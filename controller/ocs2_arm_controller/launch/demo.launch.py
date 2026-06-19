@@ -50,7 +50,7 @@ def launch_setup(context, *args, **kwargs):
     control_left, control_right = resolve_control_sides(context.launch_configurations, profile)
     control_patch = resolve_control_patch(profile)
 
-    config, _ = load_robot_config(
+    config, _, _meta = load_robot_config(
         robot_name,
         "ros2_control",
         robot_type,
@@ -100,9 +100,7 @@ def launch_setup(context, *args, **kwargs):
         )
         return []
 
-    ros2_controllers_override = prepare_ros2_controllers_override_path(
-        config, control_left, control_right, control_patch
-    )
+    ros2_controllers_override = prepare_ros2_controllers_override_path(_meta)
     if ros2_controllers_override:
         print(f"[INFO] Preloaded ros2_control config: {ros2_controllers_override}")
 
