@@ -7,13 +7,14 @@
 #include <algorithm>
 #include <cmath>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <tf2/exceptions.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
-#include <iostream>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 
 #ifdef HAS_OCS2_WHEEL_HUMANOID
 #include <ocs2_wheel_humanoid/mode/SwitchedHumanoidReferenceManager.h>
@@ -21,15 +22,128 @@
 
 namespace ocs2::controller_common
 {
+    namespace
+    {
+        struct SCurveProfile
+        {
+            double jerk{1.0};
+            double jerk_time{0.0};
+            double constant_accel_time{0.0};
+            double cruise_time{0.0};
+            double minimum_duration{0.0};
+        };
+
+        SCurveProfile makeUnitSCurve(double max_velocity, double max_acceleration, double max_jerk)
+        {
+            constexpr double kEps = 1e-9;
+            const double v = std::max(max_velocity, kEps);
+            const double a = std::max(max_acceleration, kEps);
+            const double j = std::max(max_jerk, kEps);
+
+            SCurveProfile profile;
+            profile.jerk = j;
+
+            // Fastest acceleration ramp that respects both acceleration and velocity.
+            if (v >= a * a / j)
+            {
+                profile.jerk_time = a / j;
+                profile.constant_accel_time = v / a - profile.jerk_time;
+            }
+            else
+            {
+                profile.jerk_time = std::sqrt(v / j);
+            }
+
+            const auto accelDistance = [j](double tj, double ta)
+            {
+                return j * tj * tj * tj + 1.5 * j * tj * tj * ta +
+                       0.5 * j * tj * ta * ta;
+            };
+            double accel_decel_distance =
+                2.0 * accelDistance(profile.jerk_time, profile.constant_accel_time);
+
+            if (accel_decel_distance < 1.0 - kEps)
+            {
+                const double peak_velocity =
+                    j * profile.jerk_time * (profile.jerk_time + profile.constant_accel_time);
+                profile.cruise_time = (1.0 - accel_decel_distance) / peak_velocity;
+            }
+            else
+            {
+                // The move is too short to reach the requested peak velocity.
+                const double triangular_tj = std::cbrt(1.0 / (2.0 * j));
+                if (triangular_tj <= a / j + kEps && j * triangular_tj * triangular_tj <= v + kEps)
+                {
+                    profile.jerk_time = triangular_tj;
+                    profile.constant_accel_time = 0.0;
+                }
+                else
+                {
+                    profile.jerk_time = a / j;
+                    // Solve 2*x_acc(tj, ta)=1 for the non-negative constant-acceleration time.
+                    const double tj = profile.jerk_time;
+                    const double qa = j * tj;
+                    const double qb = 3.0 * j * tj * tj;
+                    const double qc = 2.0 * j * tj * tj * tj - 1.0;
+                    profile.constant_accel_time =
+                        std::max(0.0, (-qb + std::sqrt(std::max(0.0, qb * qb - 4.0 * qa * qc))) /
+                                          (2.0 * qa));
+                }
+                profile.cruise_time = 0.0;
+            }
+
+            profile.minimum_duration =
+                4.0 * profile.jerk_time + 2.0 * profile.constant_accel_time + profile.cruise_time;
+            return profile;
+        }
+
+        double sampleUnitSCurve(const SCurveProfile& profile, double elapsed, double actual_duration)
+        {
+            if (actual_duration <= 0.0 || profile.minimum_duration <= 0.0) return 1.0;
+            if (elapsed <= 0.0) return 0.0;
+            if (elapsed >= actual_duration) return 1.0;
+            const double base_time = std::clamp(elapsed / actual_duration, 0.0, 1.0) * profile.minimum_duration;
+            const double tj = profile.jerk_time;
+            const double ta = profile.constant_accel_time;
+            const double tv = profile.cruise_time;
+            const double phase_durations[7] = {tj, ta, tj, tv, tj, ta, tj};
+            const double phase_jerks[7] = {profile.jerk, 0.0, -profile.jerk, 0.0,
+                                           -profile.jerk, 0.0, profile.jerk};
+
+            double position = 0.0;
+            double velocity = 0.0;
+            double acceleration = 0.0;
+            double remaining = base_time;
+            for (size_t phase = 0; phase < 7 && remaining > 0.0; ++phase)
+            {
+                const double dt = std::min(remaining, phase_durations[phase]);
+                const double jerk = phase_jerks[phase];
+                position += velocity * dt + 0.5 * acceleration * dt * dt +
+                            jerk * dt * dt * dt / 6.0;
+                velocity += acceleration * dt + 0.5 * jerk * dt * dt;
+                acceleration += jerk * dt;
+                remaining -= dt;
+            }
+            return std::clamp(position, 0.0, 1.0);
+        }
+
+        double quaternionDistance(const vector_t& start, const vector_t& goal)
+        {
+            Eigen::Quaterniond q0(start(6), start(3), start(4), start(5));
+            Eigen::Quaterniond q1(goal(6), goal(3), goal(4), goal(5));
+            if (q0.norm() < 1e-9) q0 = Eigen::Quaterniond::Identity(); else q0.normalize();
+            if (q1.norm() < 1e-9) q1 = q0; else q1.normalize();
+            return 2.0 * std::acos(std::clamp(std::abs(q0.dot(q1)), 0.0, 1.0));
+        }
+    } // namespace
+
     PoseBasedReferenceManager::PoseBasedReferenceManager(
         std::string topicPrefix,
         std::shared_ptr<ReferenceManagerInterface> referenceManagerPtr,
         Ocs2ReferenceTargetContext target_context)
         : ReferenceManagerDecorator(std::move(referenceManagerPtr)),
           topic_prefix_(std::move(topicPrefix)),
-          target_context_(std::move(target_context)),
-          logger_(rclcpp::get_logger("PoseBasedReferenceManager")),
-          trajectory_duration_(2.0), moveL_duration_(2.0)
+          target_context_(std::move(target_context))
     {
         dual_arm_mode_ = target_context_.dual_arm;
 
@@ -41,6 +155,8 @@ namespace ocs2::controller_common
         right_target_state_ = vector_t::Zero(7);
         body_pose_7_xyzw_ = vector_t::Zero(7);
         body_pose_7_xyzw_(6) = 1.0; // identity quaternion (geometry_msgs order)
+        head_pose_7_xyzw_ = vector_t::Zero(7);
+        head_pose_7_xyzw_(6) = 1.0;
 
         // 初始化圆弧指针
 #ifdef HAS_LINA_PLANNING
@@ -56,6 +172,31 @@ namespace ocs2::controller_common
             right_service_state_.curve = right_circle_curve_;
         }
 #endif
+    }
+
+    void PoseBasedReferenceManager::setAcceptingTargets(bool accept)
+    {
+        accepting_targets_.store(accept, std::memory_order_release);
+        if (!accept)
+        {
+            left_twist_active_ = false;
+            right_twist_active_ = false;
+        }
+    }
+
+    void PoseBasedReferenceManager::setStampedTargetHandlers(
+        PoseStampedHandler left,
+        PoseStampedHandler right,
+        DualStampedHandler dual)
+    {
+        stamped_left_handler_ = std::move(left);
+        stamped_right_handler_ = std::move(right);
+        stamped_dual_handler_ = std::move(dual);
+    }
+
+    std::shared_ptr<tf2_ros::Buffer> PoseBasedReferenceManager::getTfBuffer() const
+    {
+        return tf_buffer_;
     }
 
     void PoseBasedReferenceManager::subscribe(
@@ -107,6 +248,16 @@ namespace ocs2::controller_common
             node->create_subscription<geometry_msgs::msg::PoseStamped>(
                 "left_target/stamped", 1, leftStampedCallback);
 
+        // 左臂速度流（手柄）：latch + dt 积分，立即更新目标
+        left_twist_subscriber_ = node->create_subscription<geometry_msgs::msg::Twist>(
+            "left_target/twist", 1,
+            [this](const geometry_msgs::msg::Twist::SharedPtr msg) { leftTwistCallback(msg); });
+
+        // 左臂一次相对位移 + moveL（TwistStamped：frame_id 区分基座/末端等）
+        left_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+            "left_target/relative", 1,
+            [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) { leftRelativeCallback(msg); });
+
         // 右臂PoseStamped订阅者（仅双臂机器人）
         if (dual_arm_mode_)
         {
@@ -118,25 +269,33 @@ namespace ocs2::controller_common
             right_pose_stamped_subscriber_ =
                 node->create_subscription<geometry_msgs::msg::PoseStamped>(
                     "right_target/stamped", 1, rightStampedCallback);
+
+            right_twist_subscriber_ = node->create_subscription<geometry_msgs::msg::Twist>(
+                "right_target/twist", 1,
+                [this](const geometry_msgs::msg::Twist::SharedPtr msg) { rightTwistCallback(msg); });
+
+            right_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "right_target/relative", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) { rightRelativeCallback(msg); });
         }
-        // body Pose订阅者：收到后立即更新（不插值）
-        auto bodyCallback = [this](const geometry_msgs::msg::Pose::SharedPtr msg)
+        if (target_context_.body_target_enabled)
         {
-            this->bodyPoseCallback(msg);
-        };
-        body_pose_subscriber_ = node->create_subscription<geometry_msgs::msg::Pose>(
-            "body_target", 1, bodyCallback);
-
-        // body PoseStamped订阅者
-        auto bodyStampedCallback =
-            [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg)
-            {
-                this->bodyPoseStampedCallback(msg);
-            };
-
-        body_pose_stamped_subscriber_ =
-            node->create_subscription<geometry_msgs::msg::PoseStamped>(
-                "body_target/stamped", 1, bodyStampedCallback);
+            body_pose_subscriber_ = node->create_subscription<geometry_msgs::msg::Pose>(
+                "body_target", 1,
+                [this](const geometry_msgs::msg::Pose::SharedPtr msg) { bodyPoseCallback(msg); });
+            body_pose_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::PoseStamped>(
+                "body_target/stamped", 1,
+                [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) { bodyPoseStampedCallback(msg); });
+        }
+        if (target_context_.head_target_enabled)
+        {
+            head_pose_subscriber_ = node->create_subscription<geometry_msgs::msg::Pose>(
+                "head_target", 1,
+                [this](const geometry_msgs::msg::Pose::SharedPtr msg) { headPoseCallback(msg); });
+            head_pose_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::PoseStamped>(
+                "head_target/stamped", 1,
+                [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) { headPoseStampedCallback(msg); });
+        }
         // 删除圆弧订阅者，添加Service
 #ifdef HAS_LINA_PLANNING
         // 左臂圆弧Service
@@ -222,10 +381,31 @@ namespace ocs2::controller_common
                 node->create_publisher<geometry_msgs::msg::PoseStamped>(
                     "right_current_target", 1);
         }
+
+        if (target_context_.body_target_enabled)
+        {
+            body_target_publisher_ =
+                node->create_publisher<geometry_msgs::msg::PoseStamped>(
+                    "body_current_target", 1);
+            body_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "body_target/relative", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
+                    bodyRelativeCallback(msg);
+                });
+        }
+        if (target_context_.head_target_enabled)
+        {
+            head_target_publisher_ = node->create_publisher<geometry_msgs::msg::PoseStamped>(
+                "head_current_target", 1);
+        }
     }
 
     int PoseBasedReferenceManager::effectiveTargetStateDim() const
     {
+        if (isWheelHumanoidTargetLayout())
+        {
+            return target_context_.wheelHumanoidTargetStateDim();
+        }
         if (target_context_.reference_target_state_dim > 0)
         {
             return target_context_.reference_target_state_dim;
@@ -243,18 +423,26 @@ namespace ocs2::controller_common
     vector_t PoseBasedReferenceManager::bodySegmentForAssembly() const
     {
         if (!target_context_.body_pose_from_current_state &&
-            effectiveTargetStateDim() == Ocs2ReferenceTargetContext::kWheelHumanoidTargetStateDim)
+            target_context_.body_target_enabled)
         {
             return identityBodyPose7();
         }
         return body_pose_7_xyzw_;
     }
 
+    bool PoseBasedReferenceManager::isWheelHumanoidTargetLayout() const
+    {
+        return dual_arm_mode_ &&
+            (target_context_.body_target_enabled || target_context_.head_target_enabled);
+    }
+
     vector_t PoseBasedReferenceManager::assembleDualArmReferenceState(const vector_t& left7, const vector_t& right7) const
     {
-        if (effectiveTargetStateDim() == Ocs2ReferenceTargetContext::kWheelHumanoidTargetStateDim)
+        if (isWheelHumanoidTargetLayout())
         {
-            return assembleWheelHumanoidTargetState(left7, right7, bodySegmentForAssembly());
+            return assembleWheelHumanoidTargetState(
+                left7, right7, bodySegmentForAssembly(), head_pose_7_xyzw_,
+                target_context_.body_target_enabled, target_context_.head_target_enabled);
         }
         vector_t s = vector_t::Zero(14);
         s.segment(0, 7) = left7;
@@ -264,13 +452,342 @@ namespace ocs2::controller_common
 
     vector_t PoseBasedReferenceManager::assembleWheelHumanoidTargetState(const vector_t& left_pose7_xyzw,
                                                                          const vector_t& right_pose7_xyzw,
-                                                                         const vector_t& body_pose7_xyzw)
+                                                                         const vector_t& body_pose7_xyzw,
+                                                                         const vector_t& head_pose7_xyzw,
+                                                                         bool body_target_enabled,
+                                                                         bool head_target_enabled)
     {
-        vector_t s = vector_t::Zero(Ocs2ReferenceTargetContext::kWheelHumanoidTargetStateDim);
+        const int dim = Ocs2ReferenceTargetContext::kDualArmTargetDim +
+            (body_target_enabled ? Ocs2ReferenceTargetContext::kPoseTargetDim : 0) +
+            (head_target_enabled ? Ocs2ReferenceTargetContext::kPoseTargetDim : 0);
+        vector_t s = vector_t::Zero(dim);
         s.segment(0, 7) = left_pose7_xyzw.head<7>();
         s.segment(7, 7) = right_pose7_xyzw.head<7>();
-        s.segment(14, 7) = body_pose7_xyzw.head<7>();
+        int offset = Ocs2ReferenceTargetContext::kDualArmTargetDim;
+        if (body_target_enabled) {
+            s.segment(offset, 7) = body_pose7_xyzw.head<7>();
+            offset += Ocs2ReferenceTargetContext::kPoseTargetDim;
+        }
+        if (head_target_enabled) {
+            s.segment(offset, 7) = head_pose7_xyzw.head<7>();
+        }
         return s;
+    }
+
+    vector_t PoseBasedReferenceManager::interpolatePose7(const vector_t& start,
+                                                       const vector_t& goal,
+                                                       double alpha)
+    {
+        const double a = std::clamp(alpha, 0.0, 1.0);
+        vector_t out = vector_t::Zero(7);
+        out.segment<3>(0) = (1.0 - a) * start.segment<3>(0) + a * goal.segment<3>(0);
+
+        Eigen::Quaterniond q0(start(6), start(3), start(4), start(5));
+        Eigen::Quaterniond q1(goal(6), goal(3), goal(4), goal(5));
+        if (q0.norm() < 1e-9)
+        {
+            q0 = Eigen::Quaterniond::Identity();
+        }
+        else
+        {
+            q0.normalize();
+        }
+        if (q1.norm() < 1e-9)
+        {
+            q1 = q0;
+        }
+        else
+        {
+            q1.normalize();
+        }
+        if (q0.dot(q1) < 0.0)
+        {
+            q1.coeffs() *= -1.0;
+        }
+
+        Eigen::Quaterniond q = q0.slerp(a, q1);
+        q.normalize();
+        out(3) = q.x();
+        out(4) = q.y();
+        out(5) = q.z();
+        out(6) = q.w();
+        return out;
+    }
+
+    // 按归一化进度 alpha∈[0,1] 在 7 维 pose 路径上均匀分段采样；段内用 interpolatePose7 做位置线性插值与姿态 slerp。
+    vector_t PoseBasedReferenceManager::samplePose7Path(const std::vector<vector_t>& path,
+                                                        double alpha)
+    {
+        if (path.empty())
+        {
+            vector_t identity = vector_t::Zero(7);
+            identity(6) = 1.0;
+            return identity;
+        }
+        if (path.size() == 1)
+        {
+            return path.front();
+        }
+        const double global_alpha = std::clamp(alpha, 0.0, 1.0);
+        const size_t num_segments = path.size() - 1;
+        const double segment_size = 1.0 / static_cast<double>(num_segments);
+        size_t segment_idx = static_cast<size_t>(global_alpha / segment_size);
+        segment_idx = std::min(segment_idx, num_segments - 1);
+        const double segment_start = static_cast<double>(segment_idx) * segment_size;
+        const double local_alpha = std::clamp((global_alpha - segment_start) / segment_size, 0.0, 1.0);
+        return interpolatePose7(path[segment_idx], path[segment_idx + 1], local_alpha);
+    }
+
+    double PoseBasedReferenceManager::minimumPoseDuration(const vector_t& start, const vector_t& goal) const
+    {
+        constexpr double kEps = 1e-9;
+        const double distance = (goal.head<3>() - start.head<3>()).norm();
+        const double angle = quaternionDistance(start, goal);
+
+        double path_velocity = std::numeric_limits<double>::infinity();
+        double path_acceleration = std::numeric_limits<double>::infinity();
+        double path_jerk = std::numeric_limits<double>::infinity();
+        if (distance > kEps)
+        {
+            path_velocity = std::min(path_velocity, moveL_max_linear_velocity_ / distance);
+            path_acceleration = std::min(path_acceleration, moveL_max_linear_acceleration_ / distance);
+            path_jerk = std::min(path_jerk, moveL_max_linear_jerk_ / distance);
+        }
+        if (angle > kEps)
+        {
+            path_velocity = std::min(path_velocity, moveL_max_angular_velocity_ / angle);
+            path_acceleration = std::min(path_acceleration, moveL_max_angular_acceleration_ / angle);
+            path_jerk = std::min(path_jerk, moveL_max_angular_jerk_ / angle);
+        }
+        if (!std::isfinite(path_velocity)) return 0.0;
+        return makeUnitSCurve(path_velocity, path_acceleration, path_jerk).minimum_duration;
+    }
+
+    double PoseBasedReferenceManager::samplePoseProgress(const vector_t& start, const vector_t& goal,
+                                                         double elapsed, double duration) const
+    {
+        constexpr double kEps = 1e-9;
+        const double distance = (goal.head<3>() - start.head<3>()).norm();
+        const double angle = quaternionDistance(start, goal);
+        if (distance <= kEps && angle <= kEps) return 1.0;
+
+        double path_velocity = std::numeric_limits<double>::infinity();
+        double path_acceleration = std::numeric_limits<double>::infinity();
+        double path_jerk = std::numeric_limits<double>::infinity();
+        if (distance > kEps)
+        {
+            path_velocity = std::min(path_velocity, moveL_max_linear_velocity_ / distance);
+            path_acceleration = std::min(path_acceleration, moveL_max_linear_acceleration_ / distance);
+            path_jerk = std::min(path_jerk, moveL_max_linear_jerk_ / distance);
+        }
+        if (angle > kEps)
+        {
+            path_velocity = std::min(path_velocity, moveL_max_angular_velocity_ / angle);
+            path_acceleration = std::min(path_acceleration, moveL_max_angular_acceleration_ / angle);
+            path_jerk = std::min(path_jerk, moveL_max_angular_jerk_ / angle);
+        }
+        return sampleUnitSCurve(makeUnitSCurve(path_velocity, path_acceleration, path_jerk), elapsed, duration);
+    }
+
+    void PoseBasedReferenceManager::resetArmReferenceBuffer(ArmReferenceBuffer& buffer,
+                                                            const vector_t& pose,
+                                                            double time)
+    {
+        buffer.startTime = time;
+        buffer.duration = 0.0;
+        buffer.path = {pose};
+        buffer.segmentDurations.clear();
+    }
+
+    void PoseBasedReferenceManager::setArmReferenceBufferFromWaypoints(
+        ArmReferenceBuffer& buffer,
+        const vector_t& fallback_start_pose,
+        const std::vector<vector_t>& waypoints,
+        double start_time,
+        double duration)
+    {
+        const bool has_active_old_path = isArmReferenceBufferActive(buffer, start_time);
+        const vector_t start_pose =
+            has_active_old_path ? sampleArmReferenceBuffer(buffer, fallback_start_pose, start_time) : fallback_start_pose;
+
+        buffer.startTime = start_time;
+        buffer.path.clear();
+        buffer.path.reserve(waypoints.size() + 1);
+        buffer.path.push_back(start_pose);
+        buffer.path.insert(buffer.path.end(), waypoints.begin(), waypoints.end());
+
+        buffer.segmentDurations.clear();
+        buffer.segmentDurations.reserve(waypoints.size());
+        double minimum_total = 0.0;
+        for (size_t i = 0; i + 1 < buffer.path.size(); ++i)
+        {
+            const double segment_minimum = minimumPoseDuration(buffer.path[i], buffer.path[i + 1]);
+            buffer.segmentDurations.push_back(segment_minimum);
+            minimum_total += segment_minimum;
+        }
+
+        const double requested = std::max(duration, 0.0);
+        const double actual_total = moveL_auto_extend_duration_ ? std::max(requested, minimum_total) : requested;
+        if (minimum_total > 1e-9)
+        {
+            const double scale = actual_total / minimum_total;
+            for (double& segment_duration : buffer.segmentDurations) segment_duration *= scale;
+        }
+        else if (!buffer.segmentDurations.empty())
+        {
+            const double equal_duration = actual_total / static_cast<double>(buffer.segmentDurations.size());
+            std::fill(buffer.segmentDurations.begin(), buffer.segmentDurations.end(), equal_duration);
+        }
+        buffer.duration = actual_total;
+        if (moveL_auto_extend_duration_ && actual_total > requested + 1e-6)
+        {
+            RCLCPP_INFO(logger_, "MoveL duration extended from %.3fs to %.3fs to satisfy limits",
+                        requested, actual_total);
+        }
+    }
+
+    vector_t PoseBasedReferenceManager::sampleArmReferenceBuffer(const ArmReferenceBuffer& buffer,
+                                                                 const vector_t& fallback_pose,
+                                                                 double time) const
+    {
+        if (buffer.path.empty())
+        {
+            return fallback_pose;
+        }
+        if (buffer.duration <= 0.0)
+        {
+            return fallback_pose;
+        }
+        const double end_time = buffer.startTime + buffer.duration;
+        if (time >= end_time)
+        {
+            return fallback_pose;
+        }
+        double elapsed = std::max(0.0, time - buffer.startTime);
+        for (size_t i = 0; i < buffer.segmentDurations.size(); ++i)
+        {
+            const double segment_duration = buffer.segmentDurations[i];
+            if (elapsed <= segment_duration || i + 1 == buffer.segmentDurations.size())
+            {
+                const double progress = samplePoseProgress(
+                    buffer.path[i], buffer.path[i + 1], elapsed, segment_duration);
+                return interpolatePose7(buffer.path[i], buffer.path[i + 1], progress);
+            }
+            elapsed -= segment_duration;
+        }
+        return buffer.path.back();
+    }
+
+    bool PoseBasedReferenceManager::isArmReferenceBufferActive(const ArmReferenceBuffer& buffer,
+                                                               double time) const
+    {
+        return !buffer.path.empty() && buffer.duration > 0.0 && time < buffer.startTime + buffer.duration;
+    }
+
+    bool PoseBasedReferenceManager::anyReferenceBufferActive(double time) const
+    {
+        if (isArmReferenceBufferActive(left_arm_reference_buffer_, time))
+        {
+            return true;
+        }
+        if (dual_arm_mode_ && isArmReferenceBufferActive(right_arm_reference_buffer_, time))
+        {
+            return true;
+        }
+        if (target_context_.body_target_enabled &&
+            isArmReferenceBufferActive(body_reference_buffer_, time))
+        {
+            return true;
+        }
+        if (target_context_.head_target_enabled &&
+            isArmReferenceBufferActive(head_reference_buffer_, time))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    void PoseBasedReferenceManager::rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(
+        double start_time, double minimum_duration)
+    {
+        double end_time = start_time + std::max(minimum_duration, 0.0);
+        const auto extend_end_time = [&end_time, start_time](const ArmReferenceBuffer& buffer)
+        {
+            const double buffer_end_time = buffer.startTime + buffer.duration;
+            if (!buffer.path.empty() && buffer.duration > 0.0 && buffer_end_time > start_time)
+            {
+                end_time = std::max(end_time, buffer_end_time);
+            }
+        };
+        extend_end_time(left_arm_reference_buffer_);
+        if (dual_arm_mode_)
+        {
+            extend_end_time(right_arm_reference_buffer_);
+        }
+        if (target_context_.body_target_enabled)
+        {
+            extend_end_time(body_reference_buffer_);
+        }
+        if (target_context_.head_target_enabled)
+        {
+            extend_end_time(head_reference_buffer_);
+        }
+        rebuildTargetTrajectoriesFromArmReferenceBuffers(start_time, end_time);
+    }
+
+    void PoseBasedReferenceManager::rebuildTargetTrajectoriesFromArmReferenceBuffers(double start_time,
+                                                                                     double end_time)
+    {
+        const double actual_end_time = std::max(end_time, start_time + moveL_sample_interval_);
+        // 按约 40ms 间隔估算离散点数，至少 2 个点（起点与终点）以便计算 dt。
+        const size_t num_samples = std::max(
+            static_cast<size_t>(std::ceil((actual_end_time - start_time) / moveL_sample_interval_)) + 1,
+            static_cast<size_t>(2));
+        const double dt = (actual_end_time - start_time) / static_cast<double>(num_samples - 1);
+
+        scalar_array_t time_trajectory;
+        vector_array_t state_trajectory;
+        time_trajectory.reserve(num_samples);
+        state_trajectory.reserve(num_samples);
+
+        const bool wheel_humanoid = isWheelHumanoidTargetLayout();
+
+        for (size_t i = 0; i < num_samples; ++i)
+        {
+            const double t = start_time + static_cast<double>(i) * dt;
+            const vector_t left_pose = sampleArmReferenceBuffer(left_arm_reference_buffer_, left_target_state_, t);
+            const vector_t right_pose = dual_arm_mode_
+                ? sampleArmReferenceBuffer(right_arm_reference_buffer_, right_target_state_, t)
+                : vector_t::Zero(7);
+
+            vector_t state;
+            if (wheel_humanoid && dual_arm_mode_)
+            {
+                const vector_t body_pose =
+                    sampleArmReferenceBuffer(body_reference_buffer_, bodySegmentForAssembly(), t);
+                const vector_t head_pose =
+                    sampleArmReferenceBuffer(head_reference_buffer_, head_pose_7_xyzw_, t);
+                state = assembleWheelHumanoidTargetState(
+                    left_pose, right_pose, body_pose, head_pose,
+                    target_context_.body_target_enabled, target_context_.head_target_enabled);
+            }
+            else if (dual_arm_mode_)
+            {
+                state = assembleDualArmReferenceState(left_pose, right_pose);
+            }
+            else
+            {
+                state = left_pose;
+            }
+
+            time_trajectory.push_back(t);
+            state_trajectory.push_back(state);
+        }
+
+        vector_array_t input_trajectory(num_samples, vector_t::Zero(target_context_.input_dim));
+        TargetTrajectories target_trajectories(time_trajectory, state_trajectory, input_trajectory);
+        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
+        publishCurrentTargets();
     }
 
     void PoseBasedReferenceManager::setBodyPoseReference(const vector_t& body_pose_xyzw_7)
@@ -297,15 +814,104 @@ namespace ocs2::controller_common
         }
     }
 
+    void PoseBasedReferenceManager::setHeadPoseReference(const vector_t& head_pose_xyzw_7)
+    {
+        if (head_pose_xyzw_7.size() >= 7)
+        {
+            head_pose_7_xyzw_ = head_pose_xyzw_7.head<7>();
+        }
+    }
+
+    void PoseBasedReferenceManager::setHeadPoseTargetOnly(const vector_t& head_pose_xyzw_7,
+                                                           bool update_target_trajectory)
+    {
+        if (head_pose_xyzw_7.size() < 7 || !target_context_.head_target_enabled)
+        {
+            return;
+        }
+        head_pose_7_xyzw_ = head_pose_xyzw_7.head<7>();
+        const double t = current_observation_.time;
+        resetArmReferenceBuffer(head_reference_buffer_, head_pose_7_xyzw_, t);
+        if (update_target_trajectory)
+        {
+            if (anyReferenceBufferActive(t))
+            {
+                rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(t, 0.0);
+            }
+            else
+            {
+                updateTargetTrajectory();
+            }
+        }
+    }
+
     void PoseBasedReferenceManager::publishCurrentTargetsFromCache()
     {
         publishCurrentTargets();
     }
 
+    void PoseBasedReferenceManager::setCoupledRightMarkerFromLeftPose(const vector_t& left_pose7_xyzw, bool publish)
+    {
+#ifndef HAS_OCS2_WHEEL_HUMANOID
+        (void)left_pose7_xyzw;
+        (void)publish;
+#else
+        if (!dual_arm_mode_ || left_pose7_xyzw.size() < 7) {
+            return;
+        }
+        auto* sw = dynamic_cast<::ocs2::wheel_humanoid::SwitchedHumanoidReferenceManager*>(referenceManagerPtr_.get());
+        if (sw == nullptr || !sw->hasCapturedCoupling()) {
+            return;
+        }
+        const scalar_t t = current_observation_.time;
+        if (!sw->isBimanualCoupled(t)) {
+            return;
+        }
+        const auto [relPos, relQuatRaw] = sw->getCouplingParameters(t);
+        Eigen::Quaternion<scalar_t> relQuat = relQuatRaw;
+        if (relQuat.norm() < 1e-9) {
+            return;
+        }
+        relQuat.normalize();
+
+        Eigen::Quaternion leftQuat(left_pose7_xyzw(6), left_pose7_xyzw(3), left_pose7_xyzw(4),
+                                             left_pose7_xyzw(5));
+        if (leftQuat.norm() < 1e-9) {
+            return;
+        }
+        leftQuat.normalize();
+
+        const Eigen::Matrix<scalar_t, 3, 1> rightPos = left_pose7_xyzw.head<3>() + leftQuat * relPos;
+        const Eigen::Quaternion<scalar_t> rightQuat = (leftQuat * relQuat).normalized();
+        right_target_state_.head<3>() = rightPos;
+        right_target_state_(3) = rightQuat.x();
+        right_target_state_(4) = rightQuat.y();
+        right_target_state_(5) = rightQuat.z();
+        right_target_state_(6) = rightQuat.w();
+        if (publish) {
+            publishCurrentTargets("right");
+        }
+#endif
+    }
+
     void PoseBasedReferenceManager::setCurrentObservation(
         const SystemObservation& observation)
     {
+        clearTwistLatchIfTimedOut();
+
+        double dt = 0.0;
+        if (has_observation_time_)
+        {
+            dt = observation.time - last_observation_time_;
+        }
         current_observation_ = observation;
+        last_observation_time_ = observation.time;
+        has_observation_time_ = true;
+
+        if (dt > 0.0 && dt < 1.0)
+        {
+            integrateLatchedTwists(dt);
+        }
     }
 
     void PoseBasedReferenceManager::updateTargetTrajectory()
@@ -340,118 +946,24 @@ namespace ocs2::controller_common
         const vector_t& previous_left_target_state,
         const vector_t& previous_right_target_state)
     {
-        // 使用 moveL_duration_ 作为插值时间
-        const double actual_duration = moveL_duration_;
-
-        // 采样间隔（秒）
-        constexpr double kSampleInterval = 0.04; // 0.04秒一个采样点（25Hz）
-
-        // 根据时间长度动态计算采样点数量
-        const size_t kNumSamples = std::max(
-            static_cast<size_t>(std::ceil(actual_duration / kSampleInterval)) + 1,
-            static_cast<size_t>(2) // 至少2个采样点
-        );
-
-        // 起始/终止时间
-        const double t0 = current_observation_.time;
-        const double t1 = t0 + actual_duration;
-        const double dt = (t1 - t0) / static_cast<double>(kNumSamples - 1);
-
-        // 组装 start / goal 的合并 state
-        // 在双臂模式下，总是同时更新两个臂的轨迹
-        vector_t start_state;
-        vector_t goal_state;
+        // dual_target/stamped 等双臂 moveL 必须写入 per-arm buffer。
+        // 否则后续单臂 continuous（裸 left/right_target）会因 buffer 空闲走
+        // updateTargetTrajectory()，把另一臂尚未结束的插值轨迹压成终点而加速。
+        const double start_time = current_observation_.time;
+        setArmReferenceBufferFromWaypoints(
+            left_arm_reference_buffer_, previous_left_target_state, {left_target_state_},
+            start_time, moveL_duration_);
         if (dual_arm_mode_)
         {
-            start_state = assembleDualArmReferenceState(previous_left_target_state, previous_right_target_state);
-            goal_state = assembleDualArmReferenceState(left_target_state_, right_target_state_);
+            setArmReferenceBufferFromWaypoints(
+                right_arm_reference_buffer_, previous_right_target_state, {right_target_state_},
+                start_time, moveL_duration_);
         }
         else
         {
-            start_state = previous_left_target_state;
-            goal_state = left_target_state_;
+            resetArmReferenceBuffer(right_arm_reference_buffer_, right_target_state_, start_time);
         }
-
-        auto interpolatePose7 = [](const vector_t& s0, const vector_t& s1,
-                                   double alpha) -> vector_t
-        {
-            vector_t out = vector_t::Zero(7);
-            // position
-            out.segment<3>(0) =
-                (1.0 - alpha) * s0.segment<3>(0) + alpha * s1.segment<3>(0);
-
-            // quaternion stored as [qx, qy, qz, qw]
-            Eigen::Quaterniond q0(s0(6), s0(3), s0(4), s0(5));
-            Eigen::Quaterniond q1(s1(6), s1(3), s1(4), s1(5));
-            if (q0.norm() < 1e-9)
-            {
-                q0 = Eigen::Quaterniond::Identity();
-            }
-            else
-            {
-                q0.normalize();
-            }
-            if (q1.norm() < 1e-9)
-            {
-                q1 = q0;
-            }
-            else
-            {
-                q1.normalize();
-            }
-
-            // 保证走最短弧（避免四元数符号翻转导致绕远）
-            if (q0.dot(q1) < 0.0)
-            {
-                q1.coeffs() *= -1.0;
-            }
-            Eigen::Quaterniond q = q0.slerp(alpha, q1);
-            q.normalize();
-
-            out(3) = q.x();
-            out(4) = q.y();
-            out(5) = q.z();
-            out(6) = q.w();
-            return out;
-        };
-
-
-        scalar_array_t time_trajectory;
-        time_trajectory.reserve(kNumSamples);
-        vector_array_t state_trajectory;
-        state_trajectory.reserve(kNumSamples);
-
-        for (size_t i = 0; i < kNumSamples; ++i)
-        {
-            const double t = t0 + static_cast<double>(i) * dt;
-            const double alpha = std::clamp(static_cast<double>(i) /
-                                            static_cast<double>(kNumSamples - 1),
-                                            0.0, 1.0);
-
-            vector_t xt;
-            if (dual_arm_mode_)
-            {
-                const vector_t left_i = interpolatePose7(start_state.segment(0, 7),
-                                                         goal_state.segment(0, 7), alpha);
-                const vector_t right_i = interpolatePose7(start_state.segment(7, 7),
-                                                          goal_state.segment(7, 7), alpha);
-                xt = assembleDualArmReferenceState(left_i, right_i);
-            }
-            else
-            {
-                xt = interpolatePose7(start_state, goal_state, alpha);
-            }
-
-            time_trajectory.push_back(t);
-            state_trajectory.push_back(std::move(xt));
-        }
-
-        vector_array_t input_trajectory(
-            kNumSamples,
-            vector_t::Zero(target_context_.input_dim));
-        TargetTrajectories target_trajectories(time_trajectory, state_trajectory,
-                                               input_trajectory);
-        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
+        rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(start_time, moveL_duration_);
     }
 
     void PoseBasedReferenceManager::updateTrajectoryWithBody(
@@ -459,186 +971,100 @@ namespace ocs2::controller_common
         const vector_t& previous_right_target_state,
         const vector_t& previous_body_target_state)
     {
-        // 仅在轮式人形 21 维目标布局下执行“左/右/腰”统一插值；其余布局退化为双臂插值
-        if (effectiveTargetStateDim() != Ocs2ReferenceTargetContext::kWheelHumanoidTargetStateDim)
+        if (!target_context_.body_target_enabled)
         {
             updateTrajectory(previous_left_target_state, previous_right_target_state);
             return;
         }
 
-        const double actual_duration = moveL_duration_;
-        constexpr double kSampleInterval = 0.04; // 25Hz
-        const size_t kNumSamples = std::max(
-            static_cast<size_t>(std::ceil(actual_duration / kSampleInterval)) + 1,
-            static_cast<size_t>(2));
-
-        const double t0 = current_observation_.time;
-        const double t1 = t0 + actual_duration;
-        const double dt = (t1 - t0) / static_cast<double>(kNumSamples - 1);
-
-        auto interpolatePose7 = [](const vector_t& s0, const vector_t& s1, double alpha) -> vector_t
+        double actual_duration = moveL_duration_;
+        if (moveL_auto_extend_duration_)
         {
-            vector_t out = vector_t::Zero(7);
-            out.segment<3>(0) =
-                (1.0 - alpha) * s0.segment<3>(0) + alpha * s1.segment<3>(0);
-
-            Eigen::Quaterniond q0(s0(6), s0(3), s0(4), s0(5));
-            Eigen::Quaterniond q1(s1(6), s1(3), s1(4), s1(5));
-            if (q0.norm() < 1e-9) q0 = Eigen::Quaterniond::Identity();
-            else q0.normalize();
-            if (q1.norm() < 1e-9) q1 = q0;
-            else q1.normalize();
-            if (q0.dot(q1) < 0.0) q1.coeffs() *= -1.0;
-
-            Eigen::Quaterniond q = q0.slerp(alpha, q1);
-            q.normalize();
-            out(3) = q.x();
-            out(4) = q.y();
-            out(5) = q.z();
-            out(6) = q.w();
-            return out;
-        };
-
-
-        vector_t start_left = previous_left_target_state.size() >= 7 ? previous_left_target_state : left_target_state_;
-        vector_t start_right = previous_right_target_state.size() >= 7 ? previous_right_target_state : right_target_state_;
-        vector_t start_body = previous_body_target_state.size() >= 7 ? previous_body_target_state : body_pose_7_xyzw_;
-        const vector_t goal_left = left_target_state_;
-        const vector_t goal_right = right_target_state_;
-        const vector_t goal_body = body_pose_7_xyzw_;
-
-        scalar_array_t time_trajectory;
-        time_trajectory.reserve(kNumSamples);
-        vector_array_t state_trajectory;
-        state_trajectory.reserve(kNumSamples);
-
-        for (size_t i = 0; i < kNumSamples; ++i)
-        {
-            const double t = t0 + static_cast<double>(i) * dt;
-            const double alpha = std::clamp(
-                static_cast<double>(i) / static_cast<double>(kNumSamples - 1), 0.0, 1.0);
-
-            const vector_t left_i = interpolatePose7(start_left, goal_left, alpha);
-            const vector_t right_i = interpolatePose7(start_right, goal_right, alpha);
-            const vector_t body_i = interpolatePose7(start_body, goal_body, alpha);
-            const vector_t xt = assembleWheelHumanoidTargetState(left_i, right_i, body_i);
-
-            time_trajectory.push_back(t);
-            state_trajectory.push_back(xt);
+            actual_duration = std::max(actual_duration, minimumPoseDuration(previous_left_target_state, left_target_state_));
+            actual_duration = std::max(actual_duration, minimumPoseDuration(previous_right_target_state, right_target_state_));
+            actual_duration = std::max(actual_duration, minimumPoseDuration(previous_body_target_state, body_pose_7_xyzw_));
         }
 
-        vector_array_t input_trajectory(
-            kNumSamples, vector_t::Zero(target_context_.input_dim));
-        TargetTrajectories target_trajectories(time_trajectory, state_trajectory, input_trajectory);
-        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
+        const double start_time = current_observation_.time;
+        setArmReferenceBufferFromWaypoints(
+            left_arm_reference_buffer_, previous_left_target_state, {left_target_state_},
+            start_time, actual_duration);
+        setArmReferenceBufferFromWaypoints(
+            right_arm_reference_buffer_, previous_right_target_state, {right_target_state_},
+            start_time, actual_duration);
+        setArmReferenceBufferFromWaypoints(
+            body_reference_buffer_, previous_body_target_state, {body_pose_7_xyzw_},
+            start_time, actual_duration);
+        rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(start_time, actual_duration);
     }
 
     void PoseBasedReferenceManager::updateBodyTrajectory(const vector_t& previous_body_target_state)
     {
-        // 仅在轮式人形 21 维目标布局下对 body 做插值；其余布局保持单点更新行为
-        if (effectiveTargetStateDim() != Ocs2ReferenceTargetContext::kWheelHumanoidTargetStateDim)
+        if (!target_context_.body_target_enabled)
         {
             updateTargetTrajectory();
             return;
         }
 
-        const double actual_duration = moveL_duration_;
-        constexpr double kSampleInterval = 0.04; // 25Hz
-        const size_t kNumSamples = std::max(
-            static_cast<size_t>(std::ceil(actual_duration / kSampleInterval)) + 1,
-            static_cast<size_t>(2));
+        const double start_time = current_observation_.time;
+        setArmReferenceBufferFromWaypoints(
+            body_reference_buffer_, previous_body_target_state, {body_pose_7_xyzw_},
+            start_time, moveL_duration_);
+        // Preserve any active left/right moveL by rebuilding from all buffers.
+        rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(start_time, moveL_duration_);
+    }
 
-        const double t0 = current_observation_.time;
-        const double t1 = t0 + actual_duration;
-        const double dt = (t1 - t0) / static_cast<double>(kNumSamples - 1);
-
-        auto interpolatePose7 = [](const vector_t& s0, const vector_t& s1, double alpha) -> vector_t
+    void PoseBasedReferenceManager::updateHeadTrajectory(const vector_t& previous_head_target_state)
+    {
+        if (!target_context_.head_target_enabled)
         {
-            vector_t out = vector_t::Zero(7);
-            out.segment<3>(0) =
-                (1.0 - alpha) * s0.segment<3>(0) + alpha * s1.segment<3>(0);
-
-            // quaternion stored as [qx, qy, qz, qw]
-            Eigen::Quaterniond q0(s0(6), s0(3), s0(4), s0(5));
-            Eigen::Quaterniond q1(s1(6), s1(3), s1(4), s1(5));
-            if (q0.norm() < 1e-9) q0 = Eigen::Quaterniond::Identity();
-            else q0.normalize();
-            if (q1.norm() < 1e-9) q1 = q0;
-            else q1.normalize();
-            if (q0.dot(q1) < 0.0) q1.coeffs() *= -1.0;
-
-            Eigen::Quaterniond q = q0.slerp(alpha, q1);
-            q.normalize();
-            out(3) = q.x();
-            out(4) = q.y();
-            out(5) = q.z();
-            out(6) = q.w();
-            return out;
-        };
-
-        vector_t start_body = previous_body_target_state;
-        if (start_body.size() < 7)
-        {
-            start_body = body_pose_7_xyzw_;
+            updateTargetTrajectory();
+            return;
         }
-        const vector_t goal_body = body_pose_7_xyzw_;
-        const vector_t fixed_left = left_target_state_;
-        const vector_t fixed_right = dual_arm_mode_ ? right_target_state_ : vector_t::Zero(7);
-
-        scalar_array_t time_trajectory;
-        time_trajectory.reserve(kNumSamples);
-        vector_array_t state_trajectory;
-        state_trajectory.reserve(kNumSamples);
-
-        for (size_t i = 0; i < kNumSamples; ++i)
-        {
-            const double t = t0 + static_cast<double>(i) * dt;
-            const double alpha = std::clamp(
-                static_cast<double>(i) / static_cast<double>(kNumSamples - 1), 0.0, 1.0);
-
-            const vector_t body_i = interpolatePose7(start_body, goal_body, alpha);
-            const vector_t xt = assembleWheelHumanoidTargetState(fixed_left, fixed_right, body_i);
-
-            time_trajectory.push_back(t);
-            state_trajectory.push_back(xt);
-        }
-
-        vector_array_t input_trajectory(
-            kNumSamples, vector_t::Zero(target_context_.input_dim));
-        TargetTrajectories target_trajectories(time_trajectory, state_trajectory, input_trajectory);
-        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
+        const double start_time = current_observation_.time;
+        setArmReferenceBufferFromWaypoints(
+            head_reference_buffer_, previous_head_target_state, {head_pose_7_xyzw_},
+            start_time, moveL_duration_);
+        rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(start_time, moveL_duration_);
     }
 
     void PoseBasedReferenceManager::updateParam()
     {
-        trajectory_duration_ =
-            node_->get_parameter("movel_trajectory_duration").as_double();
-        moveL_duration_ = node_->get_parameter("movel_duration").as_double();
+        trajectory_duration_ = std::max(0.0,
+            node_->get_parameter("movel_trajectory_duration").as_double());
+        moveL_duration_ = std::max(0.0, node_->get_parameter("movel_duration").as_double());
+        moveL_sample_interval_ = std::max(1e-3, node_->get_parameter("movel_sample_interval").as_double());
+        moveL_max_linear_velocity_ = std::max(1e-6, node_->get_parameter("movel_max_linear_velocity").as_double());
+        moveL_max_linear_acceleration_ = std::max(1e-6, node_->get_parameter("movel_max_linear_acceleration").as_double());
+        moveL_max_linear_jerk_ = std::max(1e-6, node_->get_parameter("movel_max_linear_jerk").as_double());
+        moveL_max_angular_velocity_ = std::max(1e-6, node_->get_parameter("movel_max_angular_velocity").as_double());
+        moveL_max_angular_acceleration_ = std::max(1e-6, node_->get_parameter("movel_max_angular_acceleration").as_double());
+        moveL_max_angular_jerk_ = std::max(1e-6, node_->get_parameter("movel_max_angular_jerk").as_double());
+        moveL_auto_extend_duration_ = node_->get_parameter("movel_auto_extend_duration").as_bool();
     }
 
-    void PoseBasedReferenceManager::syncWheelHumanoidCoupledOppositeArmIfNeeded(bool left_target_was_updated)
+    bool PoseBasedReferenceManager::syncWheelHumanoidCoupledOppositeArmIfNeeded(bool left_target_was_updated)
     {
 #ifndef HAS_OCS2_WHEEL_HUMANOID
         (void)left_target_was_updated;
-        return;
+        return false;
 #else
-        if (!dual_arm_mode_ ||
-            effectiveTargetStateDim() != Ocs2ReferenceTargetContext::kWheelHumanoidTargetStateDim) {
-            return;
+        if (!isWheelHumanoidTargetLayout()) {
+            return false;
         }
         auto* sw = dynamic_cast<::ocs2::wheel_humanoid::SwitchedHumanoidReferenceManager*>(referenceManagerPtr_.get());
         if (sw == nullptr) {
-            return;
+            return false;
         }
         const scalar_t t = current_observation_.time;
         if (!sw->isBimanualCoupled(t) || !sw->hasCapturedCoupling()) {
-            return;
+            return false;
         }
         const auto rel = sw->getCouplingParameters(t);
         const Eigen::Matrix<scalar_t, 3, 1> relPos = rel.first;
         Eigen::Quaternion<scalar_t> relQuat = rel.second;
         if (relQuat.norm() < static_cast<scalar_t>(1e-9)) {
-            return;
+            return false;
         }
         relQuat.normalize();
 
@@ -671,13 +1097,52 @@ namespace ocs2::controller_common
             left(5) = leftQuat.z();
             left(6) = leftQuat.w();
         }
+        return true;
 #endif
+    }
+
+    bool PoseBasedReferenceManager::isWheelHumanoidBimanualCoupled() const
+    {
+#ifndef HAS_OCS2_WHEEL_HUMANOID
+        return false;
+#else
+        if (!isWheelHumanoidTargetLayout())
+        {
+            return false;
+        }
+        auto* sw = dynamic_cast<::ocs2::wheel_humanoid::SwitchedHumanoidReferenceManager*>(
+            referenceManagerPtr_.get());
+        if (sw == nullptr)
+        {
+            return false;
+        }
+        return sw->isBimanualCoupled(current_observation_.time) && sw->hasCapturedCoupling();
+#endif
+    }
+
+    void PoseBasedReferenceManager::markLeftCouplingCommand()
+    {
+        last_left_coupling_command_stamp_ = std::chrono::steady_clock::now();
+    }
+
+    bool PoseBasedReferenceManager::isCoupledLeftLeaderFresh() const
+    {
+        if (last_left_coupling_command_stamp_.time_since_epoch().count() == 0)
+        {
+            return false;
+        }
+        const double age = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - last_left_coupling_command_stamp_).count();
+        return age < kCoupledLeftLeaderTimeoutSec_;
     }
 
     void PoseBasedReferenceManager::leftPoseCallback(
         const geometry_msgs::msg::Pose::SharedPtr msg)
     {
-        // 转换pose到状态向量（单臂和双臂模式都使用前7维）
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
         vector_t target_state = vector_t::Zero(7);
         target_state(0) = msg->position.x;
         target_state(1) = msg->position.y;
@@ -686,23 +1151,16 @@ namespace ocs2::controller_common
         target_state(4) = msg->orientation.y;
         target_state(5) = msg->orientation.z;
         target_state(6) = msg->orientation.w;
-
-        // 更新左臂target state缓存
-        left_target_state_ = target_state;
-
-        syncWheelHumanoidCoupledOppositeArmIfNeeded(true);
-
-        // 更新target trajectory
-        updateTargetTrajectory();
-
-        // 发布当前目标
-        publishCurrentTargets();
+        applyLeftAbsoluteTarget(target_state, false);
     }
 
     void PoseBasedReferenceManager::rightPoseCallback(
         const geometry_msgs::msg::Pose::SharedPtr msg)
     {
-        // 转换pose到状态向量（右臂状态为7维）
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
         vector_t target_state = vector_t::Zero(7);
         target_state(0) = msg->position.x;
         target_state(1) = msg->position.y;
@@ -711,43 +1169,430 @@ namespace ocs2::controller_common
         target_state(4) = msg->orientation.y;
         target_state(5) = msg->orientation.z;
         target_state(6) = msg->orientation.w;
-
-        // 更新右臂target state缓存
-        right_target_state_ = target_state;
-
-        syncWheelHumanoidCoupledOppositeArmIfNeeded(false);
-
-        // 更新target trajectory
-        updateTargetTrajectory();
-
-        // 发布当前目标
-        publishCurrentTargets();
+        applyRightAbsoluteTarget(target_state, false);
     }
 
     void PoseBasedReferenceManager::bodyPoseCallback(
         const geometry_msgs::msg::Pose::SharedPtr msg)
     {
-        // body_target: 直接更新，不插值
-        body_pose_7_xyzw_(0) = msg->position.x;
-        body_pose_7_xyzw_(1) = msg->position.y;
-        body_pose_7_xyzw_(2) = msg->position.z;
-        body_pose_7_xyzw_(3) = msg->orientation.x;
-        body_pose_7_xyzw_(4) = msg->orientation.y;
-        body_pose_7_xyzw_(5) = msg->orientation.z;
-        body_pose_7_xyzw_(6) = msg->orientation.w;
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        vector_t target_state = vector_t::Zero(7);
+        target_state(0) = msg->position.x;
+        target_state(1) = msg->position.y;
+        target_state(2) = msg->position.z;
+        target_state(3) = msg->orientation.x;
+        target_state(4) = msg->orientation.y;
+        target_state(5) = msg->orientation.z;
+        target_state(6) = msg->orientation.w;
+        applyBodyAbsoluteTarget(target_state, false);
+    }
 
-        updateTargetTrajectory();
+    void PoseBasedReferenceManager::headPoseCallback(
+        const geometry_msgs::msg::Pose::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        vector_t target_state(7);
+        target_state << msg->position.x, msg->position.y, msg->position.z,
+            msg->orientation.x, msg->orientation.y, msg->orientation.z, msg->orientation.w;
+        applyHeadAbsoluteTarget(target_state, false);
+    }
+
+    void PoseBasedReferenceManager::applyLeftAbsoluteTarget(const vector_t& goal7, bool interpolate)
+    {
+        markLeftCouplingCommand();
+
+        if (!interpolate)
+        {
+            // Continuous / marker Pose preempts this arm's moveL only.
+            // If the opposite arm still has an active buffer, rebuild so its trajectory is not collapsed.
+            resetArmReferenceBuffer(left_arm_reference_buffer_, goal7, current_observation_.time);
+            left_target_state_ = goal7;
+            (void)syncWheelHumanoidCoupledOppositeArmIfNeeded(true);
+            const double t = current_observation_.time;
+            if (anyReferenceBufferActive(t))
+            {
+                rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(t, 0.0);
+            }
+            else
+            {
+                updateTargetTrajectory();
+            }
+            publishCurrentTargets();
+            return;
+        }
+
+        updateParam();
+
+        const double start_time = current_observation_.time;
+        const vector_t previous_left_target_state = left_target_state_;
+        const vector_t previous_right_target_state = right_target_state_;
+
+        setArmReferenceBufferFromWaypoints(
+            left_arm_reference_buffer_, previous_left_target_state, {goal7},
+            start_time, moveL_duration_);
+        left_target_state_ = goal7;
+
+        const bool coupled = syncWheelHumanoidCoupledOppositeArmIfNeeded(true);
+        if (coupled && dual_arm_mode_)
+        {
+            const vector_t coupled_right_target = right_target_state_;
+            setArmReferenceBufferFromWaypoints(
+                right_arm_reference_buffer_, previous_right_target_state, {coupled_right_target},
+                start_time, moveL_duration_);
+        }
+
+        rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(start_time, moveL_duration_);
+        publishCurrentTargets(coupled ? "" : "left");
+    }
+
+    void PoseBasedReferenceManager::applyRightAbsoluteTarget(const vector_t& goal7, bool interpolate)
+    {
+        if (isWheelHumanoidBimanualCoupled() && isCoupledLeftLeaderFresh())
+        {
+            // Left still owns coupling (VR both-hands heartbeat, or recent left teleop).
+            // Do not inverse-sync or push a second trajectory from right_target.
+            return;
+        }
+
+        if (!interpolate)
+        {
+            resetArmReferenceBuffer(right_arm_reference_buffer_, goal7, current_observation_.time);
+            right_target_state_ = goal7;
+            (void)syncWheelHumanoidCoupledOppositeArmIfNeeded(false);
+            const double t = current_observation_.time;
+            if (anyReferenceBufferActive(t))
+            {
+                rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(t, 0.0);
+            }
+            else
+            {
+                updateTargetTrajectory();
+            }
+            publishCurrentTargets();
+            return;
+        }
+
+        updateParam();
+
+        const double start_time = current_observation_.time;
+        const vector_t previous_left_target_state = left_target_state_;
+        const vector_t previous_right_target_state = right_target_state_;
+
+        setArmReferenceBufferFromWaypoints(
+            right_arm_reference_buffer_, previous_right_target_state, {goal7},
+            start_time, moveL_duration_);
+        right_target_state_ = goal7;
+
+        const bool coupled = syncWheelHumanoidCoupledOppositeArmIfNeeded(false);
+        if (coupled && dual_arm_mode_)
+        {
+            const vector_t coupled_left_target = left_target_state_;
+            setArmReferenceBufferFromWaypoints(
+                left_arm_reference_buffer_, previous_left_target_state, {coupled_left_target},
+                start_time, moveL_duration_);
+        }
+
+        rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(start_time, moveL_duration_);
+        publishCurrentTargets(coupled ? "" : "right");
+    }
+
+    void PoseBasedReferenceManager::applyBodyAbsoluteTarget(const vector_t& goal7, bool interpolate)
+    {
+        if (goal7.size() < 7)
+        {
+            return;
+        }
+
+        if (!interpolate)
+        {
+            // Immediate body update: preempt body moveL only; preserve arm buffers.
+            body_pose_7_xyzw_ = goal7.head<7>();
+            const double t = current_observation_.time;
+            resetArmReferenceBuffer(body_reference_buffer_, body_pose_7_xyzw_, t);
+            if (anyReferenceBufferActive(t))
+            {
+                rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(t, 0.0);
+            }
+            else
+            {
+                updateTargetTrajectory();
+            }
+            publishCurrentTargets("body");
+            return;
+        }
+
+        updateParam();
+        const vector_t previous_body_target_state = body_pose_7_xyzw_;
+        body_pose_7_xyzw_ = goal7.head<7>();
+        updateBodyTrajectory(previous_body_target_state);
+        publishCurrentTargets("body");
+    }
+
+    void PoseBasedReferenceManager::applyHeadAbsoluteTarget(const vector_t& goal7, bool interpolate)
+    {
+        if (goal7.size() < 7 || !target_context_.head_target_enabled)
+        {
+            return;
+        }
+        if (!interpolate)
+        {
+            head_pose_7_xyzw_ = goal7.head<7>();
+            const double t = current_observation_.time;
+            resetArmReferenceBuffer(head_reference_buffer_, head_pose_7_xyzw_, t);
+            if (anyReferenceBufferActive(t))
+            {
+                rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(t, 0.0);
+            }
+            else
+            {
+                updateTargetTrajectory();
+            }
+            publishCurrentTargets("head");
+            return;
+        }
+
+        updateParam();
+        const vector_t previous = head_pose_7_xyzw_;
+        head_pose_7_xyzw_ = goal7.head<7>();
+        updateHeadTrajectory(previous);
+        publishCurrentTargets("head");
+    }
+
+    vector_t PoseBasedReferenceManager::composeTwistDelta(
+        const vector_t& base7, const geometry_msgs::msg::Twist& delta)
+    {
+        return integrateTwistVelocity(base7, delta, 1.0);
+    }
+
+    vector_t PoseBasedReferenceManager::integrateTwistVelocity(
+        const vector_t& base7, const geometry_msgs::msg::Twist& velocity, double dt)
+    {
+        vector_t out = base7;
+        out(0) += velocity.linear.x * dt;
+        out(1) += velocity.linear.y * dt;
+        out(2) += velocity.linear.z * dt;
+
+        const double d_roll = velocity.angular.x * dt;
+        const double d_pitch = velocity.angular.y * dt;
+        const double d_yaw = velocity.angular.z * dt;
+        if (std::abs(d_roll) > 1e-12 || std::abs(d_pitch) > 1e-12 || std::abs(d_yaw) > 1e-12)
+        {
+            Eigen::Quaterniond q(
+                base7(6), base7(3), base7(4), base7(5));
+            if (q.norm() < 1e-9)
+            {
+                q = Eigen::Quaterniond::Identity();
+            }
+            else
+            {
+                q.normalize();
+            }
+
+            const Eigen::AngleAxisd roll_angle(d_roll, Eigen::Vector3d::UnitX());
+            const Eigen::AngleAxisd pitch_angle(d_pitch, Eigen::Vector3d::UnitY());
+            const Eigen::AngleAxisd yaw_angle(d_yaw, Eigen::Vector3d::UnitZ());
+            const Eigen::Quaterniond dq = yaw_angle * pitch_angle * roll_angle;
+            q = (dq * q).normalized();
+            out(3) = q.x();
+            out(4) = q.y();
+            out(5) = q.z();
+            out(6) = q.w();
+        }
+        return out;
+    }
+
+    void PoseBasedReferenceManager::clearTwistLatchIfTimedOut()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (left_twist_active_)
+        {
+            const double age = std::chrono::duration<double>(now - left_twist_stamp_).count();
+            if (age > kTwistTimeoutSec_)
+            {
+                left_twist_active_ = false;
+                left_latched_twist_ = geometry_msgs::msg::Twist{};
+            }
+        }
+        if (right_twist_active_)
+        {
+            const double age = std::chrono::duration<double>(now - right_twist_stamp_).count();
+            if (age > kTwistTimeoutSec_)
+            {
+                right_twist_active_ = false;
+                right_latched_twist_ = geometry_msgs::msg::Twist{};
+            }
+        }
+    }
+
+    void PoseBasedReferenceManager::integrateLatchedTwists(double dt)
+    {
+        const double t = current_observation_.time;
+        bool updated = false;
+        if (left_twist_active_)
+        {
+            // Preempt this arm's moveL; opposite arm preserved via rebuild below.
+            markLeftCouplingCommand();
+            resetArmReferenceBuffer(left_arm_reference_buffer_, left_target_state_, t);
+            left_target_state_ = integrateTwistVelocity(left_target_state_, left_latched_twist_, dt);
+            (void)syncWheelHumanoidCoupledOppositeArmIfNeeded(true);
+            updated = true;
+        }
+        const bool allow_right_twist =
+            dual_arm_mode_ && right_twist_active_ &&
+            !(isWheelHumanoidBimanualCoupled() && isCoupledLeftLeaderFresh());
+        if (allow_right_twist)
+        {
+            resetArmReferenceBuffer(right_arm_reference_buffer_, right_target_state_, t);
+            right_target_state_ = integrateTwistVelocity(right_target_state_, right_latched_twist_, dt);
+            (void)syncWheelHumanoidCoupledOppositeArmIfNeeded(false);
+            updated = true;
+        }
+        if (updated)
+        {
+            if (anyReferenceBufferActive(t))
+            {
+                rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(t, 0.0);
+            }
+            else
+            {
+                updateTargetTrajectory();
+            }
+            publishCurrentTargets();
+        }
+    }
+
+    void PoseBasedReferenceManager::leftTwistCallback(
+        const geometry_msgs::msg::Twist::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        left_latched_twist_ = *msg;
+        left_twist_stamp_ = std::chrono::steady_clock::now();
+        const bool is_zero =
+            std::abs(msg->linear.x) < 1e-9 && std::abs(msg->linear.y) < 1e-9 &&
+            std::abs(msg->linear.z) < 1e-9 && std::abs(msg->angular.x) < 1e-9 &&
+            std::abs(msg->angular.y) < 1e-9 && std::abs(msg->angular.z) < 1e-9;
+        left_twist_active_ = !is_zero;
+        if (left_twist_active_)
+        {
+            markLeftCouplingCommand();
+        }
+    }
+
+    void PoseBasedReferenceManager::rightTwistCallback(
+        const geometry_msgs::msg::Twist::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        right_latched_twist_ = *msg;
+        right_twist_stamp_ = std::chrono::steady_clock::now();
+        const bool is_zero =
+            std::abs(msg->linear.x) < 1e-9 && std::abs(msg->linear.y) < 1e-9 &&
+            std::abs(msg->linear.z) < 1e-9 && std::abs(msg->angular.x) < 1e-9 &&
+            std::abs(msg->angular.y) < 1e-9 && std::abs(msg->angular.z) < 1e-9;
+        right_twist_active_ = !is_zero;
+    }
+
+    bool PoseBasedReferenceManager::twistStampedToBaseTwist(
+        const geometry_msgs::msg::TwistStamped& msg,
+        geometry_msgs::msg::Twist& out_twist_base) const
+    {
+        out_twist_base = msg.twist;
+        if (msg.header.frame_id.empty() || msg.header.frame_id == base_frame_)
+        {
+            return true;
+        }
+        if (!tf_buffer_)
+        {
+            RCLCPP_WARN(logger_, "Cannot transform relative twist from %s: TF buffer unavailable",
+                        msg.header.frame_id.c_str());
+            return false;
+        }
+        try
+        {
+            const geometry_msgs::msg::TransformStamped transform =
+                tf_buffer_->lookupTransform(base_frame_, msg.header.frame_id, tf2::TimePointZero);
+
+            geometry_msgs::msg::Vector3Stamped lin_in, lin_out, ang_in, ang_out;
+            lin_in.header = msg.header;
+            lin_in.vector = msg.twist.linear;
+            ang_in.header = msg.header;
+            ang_in.vector = msg.twist.angular;
+            tf2::doTransform(lin_in, lin_out, transform);
+            tf2::doTransform(ang_in, ang_out, transform);
+            out_twist_base.linear = lin_out.vector;
+            out_twist_base.angular = ang_out.vector;
+            return true;
+        }
+        catch (const tf2::TransformException& ex)
+        {
+            RCLCPP_WARN(logger_, "Cannot transform relative twist from %s to %s: %s",
+                        msg.header.frame_id.c_str(), base_frame_.c_str(), ex.what());
+            return false;
+        }
+    }
+
+    void PoseBasedReferenceManager::leftRelativeCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        const vector_t goal = composeTwistDelta(left_target_state_, twist_base);
+        applyLeftAbsoluteTarget(goal, true);
+    }
+
+    void PoseBasedReferenceManager::rightRelativeCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        const vector_t goal = composeTwistDelta(right_target_state_, twist_base);
+        applyRightAbsoluteTarget(goal, true);
+    }
+
+    void PoseBasedReferenceManager::bodyRelativeCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        const vector_t goal = composeTwistDelta(body_pose_7_xyzw_, twist_base);
+        applyBodyAbsoluteTarget(goal, true);
     }
 
     void PoseBasedReferenceManager::leftPoseStampedPoseCallback(
         const geometry_msgs::msg::Pose::SharedPtr msg)
     {
-        updateParam();
-
-        // 保存上一帧缓存（用于插值起点）
-        const vector_t previous_left_target_state = left_target_state_;
-
-        // 更新缓存到新目标
         vector_t target_state = vector_t::Zero(7);
         target_state(0) = msg->position.x;
         target_state(1) = msg->position.y;
@@ -756,37 +1601,12 @@ namespace ocs2::controller_common
         target_state(4) = msg->orientation.y;
         target_state(5) = msg->orientation.z;
         target_state(6) = msg->orientation.w;
-        left_target_state_ = target_state;
-
-        syncWheelHumanoidCoupledOppositeArmIfNeeded(true);
-
-        // 生成轨迹
-        if (dual_arm_mode_)
-        {
-            // 双臂模式：同时更新两个臂
-            const vector_t previous_right_target_state = right_target_state_;
-            updateTrajectory(previous_left_target_state, previous_right_target_state);
-        }
-        else
-        {
-            // 单臂模式：只更新左臂，传递零向量作为右臂占位符（不会被使用）
-            updateTrajectory(previous_left_target_state, vector_t::Zero(7));
-        }
-
-        // 发布当前目标（只发布左臂）
-        publishCurrentTargets("left");
+        applyLeftAbsoluteTarget(target_state, true);
     }
 
     void PoseBasedReferenceManager::rightPoseStampedPoseCallback(
         const geometry_msgs::msg::Pose::SharedPtr msg)
     {
-        updateParam();
-
-        // 保存上一帧缓存（用于插值起点）
-        const vector_t previous_left_target_state = left_target_state_;
-        const vector_t previous_right_target_state = right_target_state_;
-
-        // 更新缓存到新目标
         vector_t target_state = vector_t::Zero(7);
         target_state(0) = msg->position.x;
         target_state(1) = msg->position.y;
@@ -795,33 +1615,30 @@ namespace ocs2::controller_common
         target_state(4) = msg->orientation.y;
         target_state(5) = msg->orientation.z;
         target_state(6) = msg->orientation.w;
-        right_target_state_ = target_state;
-
-        syncWheelHumanoidCoupledOppositeArmIfNeeded(false);
-
-        // 生成轨迹（在双臂模式下，同时更新两个臂）
-        updateTrajectory(previous_left_target_state, previous_right_target_state);
-
-        // 发布当前目标（只发布右臂）
-        publishCurrentTargets("right");
+        applyRightAbsoluteTarget(target_state, true);
     }
 
     void PoseBasedReferenceManager::bodyPoseStampedPoseCallback(
         const geometry_msgs::msg::Pose::SharedPtr msg)
     {
-        // body_target/stamped: 与手臂一致，使用 moveL_duration 插值
-        updateParam();
-        const vector_t previous_body_target_state = body_pose_7_xyzw_;
+        vector_t target_state = vector_t::Zero(7);
+        target_state(0) = msg->position.x;
+        target_state(1) = msg->position.y;
+        target_state(2) = msg->position.z;
+        target_state(3) = msg->orientation.x;
+        target_state(4) = msg->orientation.y;
+        target_state(5) = msg->orientation.z;
+        target_state(6) = msg->orientation.w;
+        applyBodyAbsoluteTarget(target_state, true);
+    }
 
-        body_pose_7_xyzw_(0) = msg->position.x;
-        body_pose_7_xyzw_(1) = msg->position.y;
-        body_pose_7_xyzw_(2) = msg->position.z;
-        body_pose_7_xyzw_(3) = msg->orientation.x;
-        body_pose_7_xyzw_(4) = msg->orientation.y;
-        body_pose_7_xyzw_(5) = msg->orientation.z;
-        body_pose_7_xyzw_(6) = msg->orientation.w;
-
-        updateBodyTrajectory(previous_body_target_state);
+    void PoseBasedReferenceManager::headPoseStampedPoseCallback(
+        const geometry_msgs::msg::Pose::SharedPtr msg)
+    {
+        vector_t target_state(7);
+        target_state << msg->position.x, msg->position.y, msg->position.z,
+            msg->orientation.x, msg->orientation.y, msg->orientation.z, msg->orientation.w;
+        applyHeadAbsoluteTarget(target_state, true);
     }
 
     void PoseBasedReferenceManager::processPoseStamped(
@@ -864,62 +1681,11 @@ namespace ocs2::controller_common
         }
     }
 
-    void PoseBasedReferenceManager::leftPoseStampedCallback(
-        const geometry_msgs::msg::PoseStamped::SharedPtr msg)
+    bool PoseBasedReferenceManager::parsePoseStampedToState(
+        const geometry_msgs::msg::PoseStamped& pose_stamped,
+        const char* tag,
+        vector_t& out_state) const
     {
-        processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
-        {
-            leftPoseStampedPoseCallback(pose_msg);
-        });
-    }
-
-    void PoseBasedReferenceManager::rightPoseStampedCallback(
-        const geometry_msgs::msg::PoseStamped::SharedPtr msg)
-    {
-        processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
-        {
-            rightPoseStampedPoseCallback(pose_msg);
-        });
-    }
-
-    void PoseBasedReferenceManager::bodyPoseStampedCallback(
-        const geometry_msgs::msg::PoseStamped::SharedPtr msg)
-    {
-        processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
-        {
-            bodyPoseStampedPoseCallback(pose_msg);
-        });
-    }
-
-    void PoseBasedReferenceManager::dualTargetStampedCallback(
-        const nav_msgs::msg::Path::SharedPtr msg)
-    {
-        updateParam();
-
-        if (!dual_arm_mode_)
-        {
-            RCLCPP_WARN(
-                logger_,
-                "Dual target stamped callback called but dual arm mode is not enabled");
-            return;
-        }
-
-        // 支持两种格式：
-        //   2 poses: [left, right]
-        //   3 poses: [left, right, body]  -> 三条轨迹统一插值规划
-        if (msg->poses.size() != 2 && msg->poses.size() != 3)
-        {
-            RCLCPP_WARN(logger_, "Dual target path must contain 2 or 3 poses ([left,right] or [left,right,body]), got %zu",
-                        msg->poses.size());
-            return;
-        }
-
-        // 保存上一帧缓存（用于插值起点）
-        const vector_t previous_left_target_state = left_target_state_;
-        const vector_t previous_right_target_state = right_target_state_;
-        const vector_t previous_body_target_state = body_pose_7_xyzw_;
-
-        // 转换pose到状态向量的辅助函数
         auto poseToState = [](const geometry_msgs::msg::Pose& pose) -> vector_t
         {
             vector_t state = vector_t::Zero(7);
@@ -933,30 +1699,125 @@ namespace ocs2::controller_common
             return state;
         };
 
-        auto parsePoseStampedToState = [this, &poseToState](const geometry_msgs::msg::PoseStamped& pose_stamped,
-                                                             const char* tag, vector_t& out_state) -> bool
+        if (pose_stamped.header.frame_id == base_frame_)
         {
-            if (pose_stamped.header.frame_id == base_frame_)
+            out_state = poseToState(pose_stamped.pose);
+            return true;
+        }
+
+        try
+        {
+            geometry_msgs::msg::PoseStamped transformed_pose;
+            geometry_msgs::msg::TransformStamped transform =
+                tf_buffer_->lookupTransform(base_frame_, pose_stamped.header.frame_id, tf2::TimePointZero);
+            tf2::doTransform(pose_stamped, transformed_pose, transform);
+            out_state = poseToState(transformed_pose.pose);
+            return true;
+        }
+        catch (const tf2::TransformException& ex)
+        {
+            RCLCPP_WARN(logger_, "无法将%s pose从 %s 转换到 %s: %s",
+                        tag, pose_stamped.header.frame_id.c_str(), base_frame_.c_str(), ex.what());
+            return false;
+        }
+    }
+
+    void PoseBasedReferenceManager::leftPoseStampedCallback(
+        const geometry_msgs::msg::PoseStamped::SharedPtr msg)
+    {
+        if (shouldAcceptExternalTargets())
+        {
+            processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
             {
-                out_state = poseToState(pose_stamped.pose);
-                return true;
-            }
-            try
+                leftPoseStampedPoseCallback(pose_msg);
+            });
+            return;
+        }
+        if (stamped_left_handler_)
+        {
+            stamped_left_handler_(*msg);
+        }
+    }
+
+    void PoseBasedReferenceManager::rightPoseStampedCallback(
+        const geometry_msgs::msg::PoseStamped::SharedPtr msg)
+    {
+        if (shouldAcceptExternalTargets())
+        {
+            processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
             {
-                geometry_msgs::msg::PoseStamped transformed_pose;
-                geometry_msgs::msg::TransformStamped transform =
-                    tf_buffer_->lookupTransform(base_frame_, pose_stamped.header.frame_id, tf2::TimePointZero);
-                tf2::doTransform(pose_stamped, transformed_pose, transform);
-                out_state = poseToState(transformed_pose.pose);
-                return true;
-            }
-            catch (const tf2::TransformException& ex)
+                rightPoseStampedPoseCallback(pose_msg);
+            });
+            return;
+        }
+        if (stamped_right_handler_)
+        {
+            stamped_right_handler_(*msg);
+        }
+    }
+
+    void PoseBasedReferenceManager::bodyPoseStampedCallback(
+        const geometry_msgs::msg::PoseStamped::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
+        {
+            bodyPoseStampedPoseCallback(pose_msg);
+        });
+    }
+
+    void PoseBasedReferenceManager::headPoseStampedCallback(
+        const geometry_msgs::msg::PoseStamped::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
+        {
+            headPoseStampedPoseCallback(pose_msg);
+        });
+    }
+
+    void PoseBasedReferenceManager::dualTargetStampedCallback(
+        const nav_msgs::msg::Path::SharedPtr msg)
+    {
+        if (!shouldAcceptExternalTargets())
+        {
+            if (stamped_dual_handler_)
             {
-                RCLCPP_WARN(logger_, "无法将%s pose从 %s 转换到 %s: %s",
-                            tag, pose_stamped.header.frame_id.c_str(), base_frame_.c_str(), ex.what());
-                return false;
+                stamped_dual_handler_(*msg);
             }
-        };
+            return;
+        }
+        updateParam();
+
+        if (!dual_arm_mode_)
+        {
+            RCLCPP_WARN(
+                logger_,
+                "Dual target stamped callback called but dual arm mode is not enabled");
+            return;
+        }
+
+        // 支持两种格式：
+        //   2 poses: [left, right]
+        //   3 poses: [left, right, body]  -> 三条轨迹统一插值规划
+        if (msg->poses.size() != 2 &&
+            !(target_context_.body_target_enabled && msg->poses.size() == 3))
+        {
+            RCLCPP_WARN(logger_, "Dual target path must contain 2 or 3 poses ([left,right] or [left,right,body]), got %zu",
+                        msg->poses.size());
+            return;
+        }
+
+        // 保存上一帧缓存（用于插值起点）
+        const vector_t previous_left_target_state = left_target_state_;
+        const vector_t previous_right_target_state = right_target_state_;
+        const vector_t previous_body_target_state = body_pose_7_xyzw_;
 
         // 处理左臂（第一个pose）
         vector_t left_target_state;
@@ -964,6 +1825,7 @@ namespace ocs2::controller_common
         {
             return;
         }
+        markLeftCouplingCommand();
 
         // 处理右臂（第二个pose）
         vector_t right_target_state;
@@ -975,7 +1837,7 @@ namespace ocs2::controller_common
 #ifdef HAS_OCS2_WHEEL_HUMANOID
         // 在双臂耦合下，单次发布若左右臂目标与已捕获耦合关系冲突，
         // 将右臂目标匹配（投影）到由左臂目标定义的耦合流形上。
-        if (effectiveTargetStateDim() == Ocs2ReferenceTargetContext::kWheelHumanoidTargetStateDim)
+        if (isWheelHumanoidTargetLayout())
         {
             auto* sw = dynamic_cast<::ocs2::wheel_humanoid::SwitchedHumanoidReferenceManager*>(referenceManagerPtr_.get());
             if (sw != nullptr)
@@ -1069,6 +1931,10 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::pathCallback(
         const nav_msgs::msg::Path::SharedPtr msg)
     {
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
         updateParam();
 
         if (msg->poses.empty())
@@ -1161,101 +2027,24 @@ namespace ocs2::controller_common
         const std::vector<vector_t>& right_arm_waypoints,
         double trajectory_duration_sec)
     {
-        constexpr double kSampleInterval = 0.04;
-        const size_t kNumSamples = std::max(
-            static_cast<size_t>(std::ceil(trajectory_duration_sec / kSampleInterval)) + 1,
-            static_cast<size_t>(2));
-
-        const double t0 = current_observation_.time;
-        const double t1 = t0 + trajectory_duration_sec;
-        const double dt = (t1 - t0) / static_cast<double>(kNumSamples - 1);
-
-        auto interpolatePose7 = [](const vector_t& s0, const vector_t& s1,
-                                   double alpha) -> vector_t
+        const double start_time = current_observation_.time;
+        if (!left_arm_waypoints.empty())
         {
-            vector_t out = vector_t::Zero(7);
-            out.segment<3>(0) =
-                (1.0 - alpha) * s0.segment<3>(0) + alpha * s1.segment<3>(0);
-
-            Eigen::Quaterniond q0(s0(6), s0(3), s0(4), s0(5));
-            Eigen::Quaterniond q1(s1(6), s1(3), s1(4), s1(5));
-            if (q0.norm() < 1e-9) q0 = Eigen::Quaterniond::Identity();
-            else q0.normalize();
-            if (q1.norm() < 1e-9) q1 = q0;
-            else q1.normalize();
-            if (q0.dot(q1) < 0.0) q1.coeffs() *= -1.0;
-
-            Eigen::Quaterniond q = q0.slerp(alpha, q1);
-            q.normalize();
-            out(3) = q.x(); out(4) = q.y(); out(5) = q.z(); out(6) = q.w();
-            return out;
-        };
-
-        std::vector<vector_t> left_full_path;
-        left_full_path.push_back(left_target_state_);
-        left_full_path.insert(left_full_path.end(), left_arm_waypoints.begin(), left_arm_waypoints.end());
-
-        std::vector<vector_t> right_full_path;
-        if (dual_arm_mode_)
-        {
-            right_full_path.push_back(right_target_state_);
-            right_full_path.insert(right_full_path.end(), right_arm_waypoints.begin(), right_arm_waypoints.end());
+            setArmReferenceBufferFromWaypoints(left_arm_reference_buffer_, left_target_state_,
+                                               left_arm_waypoints, start_time, trajectory_duration_sec);
+            left_target_state_ = left_arm_waypoints.back();
         }
-
-        scalar_array_t time_trajectory;
-        time_trajectory.reserve(kNumSamples);
-        vector_array_t state_trajectory;
-        state_trajectory.reserve(kNumSamples);
-
-        auto interpolateAlongPath =
-            [&interpolatePose7](const std::vector<vector_t>& path, double global_alpha) -> vector_t
+        if (dual_arm_mode_ && !right_arm_waypoints.empty())
         {
-            if (path.size() == 1) return path[0];
-            const size_t num_segments = path.size() - 1;
-            const double segment_size = 1.0 / static_cast<double>(num_segments);
-            size_t segment_idx = static_cast<size_t>(global_alpha / segment_size);
-            segment_idx = std::min(segment_idx, num_segments - 1);
-            const double segment_start = static_cast<double>(segment_idx) * segment_size;
-            const double clamped_alpha = std::clamp((global_alpha - segment_start) / segment_size, 0.0, 1.0);
-            return interpolatePose7(path[segment_idx], path[segment_idx + 1], clamped_alpha);
-        };
-
-        for (size_t i = 0; i < kNumSamples; ++i)
-        {
-            const double t = t0 + static_cast<double>(i) * dt;
-            const double global_alpha = static_cast<double>(i) / static_cast<double>(kNumSamples - 1);
-
-            vector_t combined_state;
-            if (dual_arm_mode_)
-            {
-                combined_state = assembleDualArmReferenceState(
-                    interpolateAlongPath(left_full_path, global_alpha),
-                    interpolateAlongPath(right_full_path, global_alpha));
-            }
-            else
-            {
-                combined_state = interpolateAlongPath(left_full_path, global_alpha);
-            }
-
-            time_trajectory.push_back(t);
-            state_trajectory.push_back(combined_state);
+            setArmReferenceBufferFromWaypoints(right_arm_reference_buffer_, right_target_state_,
+                                               right_arm_waypoints, start_time, trajectory_duration_sec);
+            right_target_state_ = right_arm_waypoints.back();
         }
+        rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(start_time, trajectory_duration_sec);
 
-        if (!left_arm_waypoints.empty()) left_target_state_ = left_arm_waypoints.back();
-        if (dual_arm_mode_ && !right_arm_waypoints.empty()) right_target_state_ = right_arm_waypoints.back();
-
-        vector_array_t input_trajectory(kNumSamples, vector_t::Zero(target_context_.input_dim));
-        TargetTrajectories target_trajectories(time_trajectory, state_trajectory, input_trajectory);
-        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
-
-        publishCurrentTargets();
-
-        if (dual_arm_mode_)
-            RCLCPP_INFO(logger_, "处理路径（双臂模式）：左臂 %zu 个路径点，右臂 %zu 个路径点，生成 %zu 个轨迹点",
-                        left_arm_waypoints.size(), right_arm_waypoints.size(), kNumSamples);
-        else
-            RCLCPP_INFO(logger_, "处理路径（单臂模式）：%zu 个路径点，生成 %zu 个轨迹点",
-                        left_arm_waypoints.size(), kNumSamples);
+        RCLCPP_INFO(logger_, "MoveL S-curve path: left=%zu, right=%zu, duration=%.3fs",
+                    left_arm_waypoints.size(), right_arm_waypoints.size(),
+                    std::max(left_arm_reference_buffer_.duration, right_arm_reference_buffer_.duration));
     }
 
     void PoseBasedReferenceManager::handleExecutePathService(
@@ -1267,23 +2056,37 @@ namespace ocs2::controller_common
         double duration = request->trajectory_duration;
         if (duration <= 0.0) duration = trajectory_duration_;
 
-        auto poseToState = [](const geometry_msgs::msg::PoseStamped& ps) -> vector_t
-        {
-            vector_t s = vector_t::Zero(7);
-            s(0) = ps.pose.position.x;    s(1) = ps.pose.position.y;    s(2) = ps.pose.position.z;
-            s(3) = ps.pose.orientation.x; s(4) = ps.pose.orientation.y;
-            s(5) = ps.pose.orientation.z; s(6) = ps.pose.orientation.w;
-            return s;
-        };
-
         std::vector<vector_t> left_arm_waypoints;
         std::vector<vector_t> right_arm_waypoints;
 
         for (const auto& ps : request->left_arm_path.poses)
-            left_arm_waypoints.push_back(poseToState(ps));
+        {
+            vector_t state;
+            if (!parsePoseStampedToState(ps, "左臂路径点", state))
+            {
+                response->success = false;
+                response->message = "failed to transform left_arm_path waypoint to base frame";
+                response->estimated_duration = 0.0;
+                return;
+            }
+            left_arm_waypoints.push_back(state);
+        }
+
         if (dual_arm_mode_)
+        {
             for (const auto& ps : request->right_arm_path.poses)
-                right_arm_waypoints.push_back(poseToState(ps));
+            {
+                vector_t state;
+                if (!parsePoseStampedToState(ps, "右臂路径点", state))
+                {
+                    response->success = false;
+                    response->message = "failed to transform right_arm_path waypoint to base frame";
+                    response->estimated_duration = 0.0;
+                    return;
+                }
+                right_arm_waypoints.push_back(state);
+            }
+        }
 
         if (dual_arm_mode_ && request->left_arm_path.poses.empty() && request->right_arm_path.poses.empty())
         {
@@ -1293,14 +2096,63 @@ namespace ocs2::controller_common
             return;
         }
 
-        if (left_arm_waypoints.empty()) left_arm_waypoints.push_back(left_target_state_);
-        if (dual_arm_mode_ && right_arm_waypoints.empty()) right_arm_waypoints.push_back(right_target_state_);
+        const double start_time = current_observation_.time;
+        double end_time = start_time + duration;
 
-        runInterpolatedPathTrajectory(left_arm_waypoints, right_arm_waypoints, duration);
+        if (!left_arm_waypoints.empty())
+        {
+            setArmReferenceBufferFromWaypoints(
+                left_arm_reference_buffer_, left_target_state_, left_arm_waypoints, start_time, duration);
+            left_target_state_ = left_arm_waypoints.back();
+            end_time = std::max(end_time, left_arm_reference_buffer_.startTime + left_arm_reference_buffer_.duration);
+        }
+
+        if (dual_arm_mode_ && !right_arm_waypoints.empty())
+        {
+            setArmReferenceBufferFromWaypoints(
+                right_arm_reference_buffer_, right_target_state_, right_arm_waypoints, start_time, duration);
+            right_target_state_ = right_arm_waypoints.back();
+            end_time = std::max(end_time, right_arm_reference_buffer_.startTime + right_arm_reference_buffer_.duration);
+        }
+
+        const auto extendEndTimeFromActiveBuffer = [&end_time, start_time](const ArmReferenceBuffer& buffer)
+        {
+            if (!buffer.path.empty() && buffer.duration > 0.0)
+            {
+                const double buffer_end_time = buffer.startTime + buffer.duration;
+                if (buffer_end_time > start_time)
+                {
+                    end_time = std::max(end_time, buffer_end_time);
+                }
+            }
+        };
+        extendEndTimeFromActiveBuffer(left_arm_reference_buffer_);
+        if (dual_arm_mode_)
+        {
+            extendEndTimeFromActiveBuffer(right_arm_reference_buffer_);
+        }
+        if (target_context_.body_target_enabled)
+        {
+            extendEndTimeFromActiveBuffer(body_reference_buffer_);
+        }
+        if (target_context_.head_target_enabled)
+        {
+            extendEndTimeFromActiveBuffer(head_reference_buffer_);
+        }
+
+        if (!dual_arm_mode_ && left_arm_waypoints.empty())
+        {
+            response->success = false;
+            response->message = "left_arm_path is empty";
+            response->estimated_duration = 0.0;
+            return;
+        }
+
+        rebuildTargetTrajectoriesFromArmReferenceBuffers(start_time, end_time);
 
         response->success = true;
-        response->message = "trajectory applied";
-        response->estimated_duration = duration;
+        response->message = "trajectory stitched";
+        response->estimated_duration = end_time - start_time;
     }
 
     void PoseBasedReferenceManager::resetTargetStateCache()
@@ -1310,6 +2162,12 @@ namespace ocs2::controller_common
         right_target_state_ = vector_t::Zero(7);
         body_pose_7_xyzw_ = vector_t::Zero(7);
         body_pose_7_xyzw_(6) = 1.0;
+        head_pose_7_xyzw_ = vector_t::Zero(7);
+        head_pose_7_xyzw_(6) = 1.0;
+        left_arm_reference_buffer_ = ArmReferenceBuffer{};
+        right_arm_reference_buffer_ = ArmReferenceBuffer{};
+        body_reference_buffer_ = ArmReferenceBuffer{};
+        head_reference_buffer_ = ArmReferenceBuffer{};
 
         RCLCPP_INFO(logger_,
                     "Target state cache reset - cleared all cached target states");
@@ -1319,16 +2177,26 @@ namespace ocs2::controller_common
         const vector_t& left_ee_pose, const vector_t& right_ee_pose,
         bool update_target_trajectory)
     {
-        // 设置左臂pose到缓存
-        left_target_state_ = left_ee_pose;
+        const double t = current_observation_.time;
+        const bool left_buffer_active = isArmReferenceBufferActive(left_arm_reference_buffer_, t);
+        const bool right_buffer_active = isArmReferenceBufferActive(right_arm_reference_buffer_, t);
+
+        if (!left_buffer_active)
+        {
+            left_target_state_ = left_ee_pose;
+        }
 
         // 如果是双臂模式，设置右臂pose到缓存
         if (dual_arm_mode_)
         {
-            right_target_state_ = right_ee_pose;
-            // 仅轮式人形 21 维布局需要在此处把缓存推入 ReferenceManager；固定臂控仍保持 7/14 维原行为
+            if (!right_buffer_active)
+            {
+                right_target_state_ = right_ee_pose;
+            }
+            // Optional wheel-humanoid pose blocks require rebuilding the full explicit layout.
             if (update_target_trajectory &&
-                effectiveTargetStateDim() == Ocs2ReferenceTargetContext::kWheelHumanoidTargetStateDim)
+                isWheelHumanoidTargetLayout() &&
+                !anyReferenceBufferActive(t))
             {
                 updateTargetTrajectory();
             }
@@ -1338,14 +2206,53 @@ namespace ocs2::controller_common
         publishCurrentTargets();
     }
 
-    void PoseBasedReferenceManager::publishCurrentTargets(
-        const std::string& arm_type)
+    void PoseBasedReferenceManager::resetLeftEndEffectorTarget(
+        const vector_t& pose, bool update_target_trajectory)
     {
-        // 根据 arm_type 决定发布哪个臂的目标
-        bool publish_left =
-            (arm_type.empty() || arm_type == "both" || arm_type == "left");
-        bool publish_right =
-            (arm_type.empty() || arm_type == "both" || arm_type == "right");
+        if (pose.size() != 7)
+        {
+            RCLCPP_ERROR(logger_, "left EE target must have 7 elements");
+            return;
+        }
+        left_target_state_ = pose;
+        resetArmReferenceBuffer(left_arm_reference_buffer_, pose, current_observation_.time);
+        if (update_target_trajectory &&
+            isWheelHumanoidTargetLayout())
+        {
+            updateTargetTrajectory();
+        }
+        publishCurrentTargets("left");
+    }
+
+    void PoseBasedReferenceManager::resetRightEndEffectorTarget(
+        const vector_t& pose, bool update_target_trajectory)
+    {
+        if (pose.size() != 7)
+        {
+            RCLCPP_ERROR(logger_, "right EE target must have 7 elements");
+            return;
+        }
+        right_target_state_ = pose;
+        resetArmReferenceBuffer(right_arm_reference_buffer_, pose, current_observation_.time);
+        if (update_target_trajectory &&
+            isWheelHumanoidTargetLayout())
+        {
+            updateTargetTrajectory();
+        }
+        publishCurrentTargets("right");
+    }
+
+    void PoseBasedReferenceManager::publishCurrentTargets(
+        const std::string& target_type)
+    {
+        const bool publish_left =
+            (target_type.empty() || target_type == "both" || target_type == "left");
+        const bool publish_right =
+            (target_type.empty() || target_type == "both" || target_type == "right");
+        const bool publish_body =
+            (target_type.empty() || target_type == "both" || target_type == "body");
+        const bool publish_head =
+            (target_type.empty() || target_type == "both" || target_type == "head");
 
         // 发布左臂当前目标
         if (publish_left)
@@ -1377,6 +2284,36 @@ namespace ocs2::controller_common
             right_target_msg.pose.orientation.z = right_target_state_(5);
             right_target_msg.pose.orientation.w = right_target_state_(6);
             right_target_publisher_->publish(right_target_msg);
+        }
+
+        if (target_context_.body_target_enabled && publish_body && body_target_publisher_)
+        {
+            geometry_msgs::msg::PoseStamped body_target_msg;
+            body_target_msg.header.stamp = clock_->now();
+            body_target_msg.header.frame_id = base_frame_;
+            body_target_msg.pose.position.x = body_pose_7_xyzw_(0);
+            body_target_msg.pose.position.y = body_pose_7_xyzw_(1);
+            body_target_msg.pose.position.z = body_pose_7_xyzw_(2);
+            body_target_msg.pose.orientation.x = body_pose_7_xyzw_(3);
+            body_target_msg.pose.orientation.y = body_pose_7_xyzw_(4);
+            body_target_msg.pose.orientation.z = body_pose_7_xyzw_(5);
+            body_target_msg.pose.orientation.w = body_pose_7_xyzw_(6);
+            body_target_publisher_->publish(body_target_msg);
+        }
+
+        if (target_context_.head_target_enabled && publish_head && head_target_publisher_)
+        {
+            geometry_msgs::msg::PoseStamped msg;
+            msg.header.stamp = clock_->now();
+            msg.header.frame_id = base_frame_;
+            msg.pose.position.x = head_pose_7_xyzw_(0);
+            msg.pose.position.y = head_pose_7_xyzw_(1);
+            msg.pose.position.z = head_pose_7_xyzw_(2);
+            msg.pose.orientation.x = head_pose_7_xyzw_(3);
+            msg.pose.orientation.y = head_pose_7_xyzw_(4);
+            msg.pose.orientation.z = head_pose_7_xyzw_(5);
+            msg.pose.orientation.w = head_pose_7_xyzw_(6);
+            head_target_publisher_->publish(msg);
         }
     }
 
@@ -1638,19 +2575,6 @@ namespace ocs2::controller_common
             RCLCPP_WARN(logger_, "%s", response->message.c_str());
             return;
         }
-        //由于没有ocs2运行结束的反馈，先不加线程锁
-        // // 检查是否正在执行
-        // {
-        //     std::lock_guard<std::mutex> lock(left_service_state_.mutex);
-        //     if (left_service_state_.is_executing)
-        //     {
-        //         response->success = false;
-        //         response->message =
-        //             "The left arm is executing another circular arc trajectory. Please wait for it to complete";
-        //         RCLCPP_WARN(logger_, "%s", response->message.c_str());
-        //         return;
-        //     }
-        // }
 
         // 转换坐标系
         arms_ros2_control_msgs::msg::CircleMessage::SharedPtr base_frame_msg =
@@ -1698,19 +2622,6 @@ namespace ocs2::controller_common
             RCLCPP_WARN(logger_, "%s", response->message.c_str());
             return;
         }
-        //由于没有合适的反馈，暂时不加线程锁
-        // // 检查是否正在执行
-        // {
-        //     std::lock_guard<std::mutex> lock(right_service_state_.mutex);
-        //     if (right_service_state_.is_executing)
-        //     {
-        //         response->success = false;
-        //         response->message =
-        //             "The right arm is executing another circular arc trajectory. Please wait for it to complete";
-        //         RCLCPP_WARN(logger_, "%s", response->message.c_str());
-        //         return;
-        //     }
-        // }
 
         // 转换坐标系
         arms_ros2_control_msgs::msg::CircleMessage::SharedPtr base_frame_msg =

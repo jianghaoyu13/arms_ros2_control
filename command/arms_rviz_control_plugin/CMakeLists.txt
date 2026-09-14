@@ -14,6 +14,8 @@ find_package(rviz_common REQUIRED)
 find_package(arms_controller_common REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(arms_ros2_control_msgs REQUIRED)
 
 # rviz2 is built against Qt5 on Jazzy and Qt6 on Kilted+ / Lyrical. A plugin
@@ -33,7 +35,6 @@ cmake_language(CALL qt${QT_VERSION_MAJOR}_wrap_cpp MOC_FILES
         include/arms_rviz_control_plugin/gripper_control_panel.hpp
         include/arms_rviz_control_plugin/joint_control_panel.hpp
         include/arms_rviz_control_plugin/wbc_capability_panel.hpp
-        include/arms_rviz_control_plugin/wbc_current_state_panel.hpp
         include/arms_rviz_control_plugin/switch_button.hpp
 )
 
@@ -43,7 +44,6 @@ set(SRC_FILES
         src/gripper_control_panel.cpp
         src/joint_control_panel.cpp
         src/wbc_capability_panel.cpp
-        src/wbc_current_state_panel.cpp
         src/switch_button.cpp
 )
 
@@ -60,6 +60,8 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
   arms_controller_common::arms_controller_common
   ${sensor_msgs_TARGETS}
   ${std_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  tf2::tf2
   ${arms_ros2_control_msgs_TARGETS}
 )
 

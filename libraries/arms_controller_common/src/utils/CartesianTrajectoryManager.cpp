@@ -1,10 +1,20 @@
 #include "arms_controller_common/utils/CartesianTrajectoryManager.h"
+#include "arms_controller_common/utils/TrajectoryRecorder.h"
 #include <Eigen/Geometry>
 #include <arms_ros2_control_msgs/msg/linear_message.hpp>
+#include <cmath>
 #include <iostream>
 #include <sstream>
 
 #include "../../include/arms_controller_common/utils/Kinematics.h"
+
+namespace
+{
+    // Marker / DLS tracking must stay cheap at control rate. AUTO/BFGS keep the
+    // full IK budget so execute_linear still honors ik_type.
+    constexpr int kRealtimeIkMaxIterations = 50;
+    constexpr double kRealtimeIkAcceptTol = 1.0e-3;
+}
 
 namespace arms_controller_common
 {
@@ -543,6 +553,45 @@ namespace arms_controller_common
         return true;
     }
 
+    bool CartesianTrajectoryManager::solveRealtimeTrackingIK(
+        const std::string& arm_name,
+        const EndEffectorPose& pose,
+        Eigen::VectorXd& current_joint_pos,
+        std::vector<double>& result,
+        const char* motion_name)
+    {
+        const auto solver = arm_kinematics_->getSolverType();
+        const bool dls_rt = (solver == ArmKinematics::SolverType::DLS);
+        const int max_iters = dls_rt ? kRealtimeIkMaxIterations : 1500;
+        const double tol = dls_rt ? kRealtimeIkAcceptTol : 1.0e-4;
+
+        Eigen::VectorXd solution;
+        ArmKinematics::SolutionInfo info;
+        const bool strict_ok = arm_kinematics_->solveSingleArmIKWithInfo(
+            pose, current_joint_pos, solution, info, arm_name, max_iters, tol);
+
+        const bool size_ok = solution.size() == current_joint_pos.size();
+        const bool residual_ok =
+            dls_rt && size_ok && std::isfinite(info.poseErrorNorm) &&
+            info.poseErrorNorm <= kRealtimeIkAcceptTol;
+
+        if (!strict_ok && !residual_ok)
+        {
+            std::ostringstream oss;
+            oss << "IK failed while calculating " << motion_name << " joint position for " << arm_name
+                << " arm: solver=" << ArmKinematics::solverTypeName(info.usedSolver)
+                << ", status=" << info.status
+                << ", final_error=" << info.poseErrorNorm;
+            last_error_ = oss.str();
+            RCLCPP_ERROR(logger_, "%s", last_error_.c_str());
+            return false;
+        }
+
+        current_joint_pos = solution;
+        result.assign(solution.data(), solution.data() + solution.size());
+        return true;
+    }
+
     bool CartesianTrajectoryManager::stepLineArm(
         const std::string& arm_name,
         std::unique_ptr<planning::moveL>& planner,
@@ -569,23 +618,21 @@ namespace arms_controller_common
             movel_point.quaternion_point.q.y, movel_point.quaternion_point.q.z);
         pose.setQuaternion(q);
 
-        Eigen::VectorXd solution;
-        ArmKinematics::SolutionInfo info;
-        if (!arm_kinematics_->solveSingleArmIKWithInfo(
-            pose, current_joint_pos, solution, info, arm_name, 50))
+        auto& rec = arms_controller_common::TrajectoryRecorder::instance();
+        if (rec.enabled())
         {
-            std::ostringstream oss;
-            oss << "IK failed while calculating MoveL joint position for " << arm_name
-                << " arm: solver=" << ArmKinematics::solverTypeName(info.usedSolver)
-                << ", status=" << info.status
-                << ", final_error=" << info.poseErrorNorm;
-            last_error_ = oss.str();
-            RCLCPP_ERROR(logger_, "%s", last_error_.c_str());
-            return false;
+            arms_controller_common::TrajSample cs;
+            cs.stamp_sec = last_sample_stamp_;
+            cs.position = {movel_point.cart_pos(0), movel_point.cart_pos(1), movel_point.cart_pos(2)};
+            cs.quat_xyzw = {movel_point.quaternion_point.q.x, movel_point.quaternion_point.q.y,
+                            movel_point.quaternion_point.q.z, movel_point.quaternion_point.q.w};
+            rec.appendCal(arm_name, cs);
         }
 
-        current_joint_pos = solution;
-        result.assign(solution.data(), solution.data() + solution.size());
+        if (!solveRealtimeTrackingIK(arm_name, pose, current_joint_pos, result, "MoveL"))
+        {
+            return false;
+        }
         if (planner->isMotionOver())
         {
             completed_ = !dual_arm_mode_;
@@ -619,23 +666,21 @@ namespace arms_controller_common
             movec_point.quaternion_point.q.y, movec_point.quaternion_point.q.z);
         pose.setQuaternion(q);
 
-        Eigen::VectorXd solution;
-        ArmKinematics::SolutionInfo info;
-        if (!arm_kinematics_->solveSingleArmIKWithInfo(
-            pose, current_joint_pos, solution, info, arm_name, 50, 1e-4))
+        auto& rec = arms_controller_common::TrajectoryRecorder::instance();
+        if (rec.enabled())
         {
-            std::ostringstream oss;
-            oss << "IK failed while calculating MoveC joint position for " << arm_name
-                << " arm: solver=" << ArmKinematics::solverTypeName(info.usedSolver)
-                << ", status=" << info.status
-                << ", final_error=" << info.poseErrorNorm;
-            last_error_ = oss.str();
-            RCLCPP_ERROR(logger_, "%s", last_error_.c_str());
-            return false;
+            arms_controller_common::TrajSample cs;
+            cs.stamp_sec = last_sample_stamp_;
+            cs.position = {movec_point.cart_pos(0), movec_point.cart_pos(1), movec_point.cart_pos(2)};
+            cs.quat_xyzw = {movec_point.quaternion_point.q.x, movec_point.quaternion_point.q.y,
+                            movec_point.quaternion_point.q.z, movec_point.quaternion_point.q.w};
+            rec.appendCal(arm_name, cs);
         }
 
-        current_joint_pos = solution;
-        result.assign(solution.data(), solution.data() + solution.size());
+        if (!solveRealtimeTrackingIK(arm_name, pose, current_joint_pos, result, "MoveC"))
+        {
+            return false;
+        }
         if (planner->isMotionOver())
         {
             completed_ = !dual_arm_mode_;

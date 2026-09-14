@@ -4,6 +4,7 @@
 //
 
 #include "arms_target_manager/MarkerFactory.h"
+#include <builtin_interfaces/msg/time.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <algorithm>
 #include <cmath>
@@ -31,7 +32,10 @@ namespace arms_ros2_control::command
     {
         visualization_msgs::msg::InteractiveMarker interactiveMarker;
         interactiveMarker.header.frame_id = frame_id_;
-        interactiveMarker.header.stamp = node_->now();
+        // stamp=0: retransform into header.frame_id every frame. A non-zero stamp
+        // freezes the pose into RViz's Fixed Frame, so dragging one marker with
+        // MOVE_ROTATE_3D jumps the other by T(marker_frame → Fixed Frame).
+        interactiveMarker.header.stamp = builtin_interfaces::msg::Time();
         interactiveMarker.name = name;
         interactiveMarker.scale = enable_interaction ? 0.2 : 0.001;
         interactiveMarker.description = description;
@@ -86,11 +90,13 @@ namespace arms_ros2_control::command
         const std::string& name,
         const geometry_msgs::msg::Pose& pose,
         bool enable_interaction,
-        const std::set<std::string>& available_joints) const
+        const std::set<std::string>& available_joints,
+        bool full_6d,
+        MarkerState mode) const
     {
         visualization_msgs::msg::InteractiveMarker interactiveMarker;
         interactiveMarker.header.frame_id = frame_id_;
-        interactiveMarker.header.stamp = node_->now();
+        interactiveMarker.header.stamp = builtin_interfaces::msg::Time();
         interactiveMarker.name = name;
         interactiveMarker.scale = enable_interaction ? 0.25 : 0.001;
         interactiveMarker.description = "Head Target";
@@ -111,12 +117,24 @@ namespace arms_ros2_control::command
         visualization_msgs::msg::InteractiveMarkerControl arrowControl;
         arrowControl.always_visible = true;
         arrowControl.markers.push_back(arrowMarker);
+        if (full_6d)
+        {
+            auto centerMarker = mode == MarkerState::CONTINUOUS
+                ? createSphereMarker("red") : createBoxMarker("red");
+            centerMarker.color.a = arrowMarker.color.a;
+            arrowControl.markers.push_back(centerMarker);
+        }
         arrowControl.interaction_mode = visualization_msgs::msg::InteractiveMarkerControl::NONE;
         interactiveMarker.controls.push_back(arrowControl);
 
         // 根据是否启用交互功能和可用的关节添加旋转控制
         if (enable_interaction)
         {
+            if (full_6d)
+            {
+                addMovementControls(interactiveMarker);
+                return interactiveMarker;
+            }
             visualization_msgs::msg::InteractiveMarkerControl control;
 
             // 根据可用的关节添加对应的旋转控制
@@ -273,4 +291,3 @@ namespace arms_ros2_control::command
     }
 
 } // namespace arms_ros2_control::command
-

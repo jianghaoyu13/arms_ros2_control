@@ -10,6 +10,7 @@
 #include "ocs2_arm_controller/FSM/StateMoveJ.h"
 #include <arms_controller_common/utils/GravityCompensation.h>
 #include "arms_controller_common/utils/Kinematics.h"
+#include <ocs2_controller_common/mpc/MpcExecutionParams.hpp>
 
 namespace ocs2::mobile_manipulator
 {
@@ -57,8 +58,13 @@ namespace ocs2::mobile_manipulator
     controller_interface::return_type Ocs2ArmController::update(const rclcpp::Time& time,
                                                                 const rclcpp::Duration& period)
     {
-        // Publish end effector pose (regardless of current state)
-        ctrl_comp_->updateObservation(time);
+        const std::string fsm = current_state_ ? current_state_->state_name_string : "none";
+        ctrl_comp_->beginRtCycle();
+        ctrl_comp_->applyRtLoopSchedulingOnce();
+        {
+            auto obs_scope = ctrl_comp_->rtScopeObs();
+            ctrl_comp_->updateObservation(time);
+        }
 
         if (mode_ == FSMMode::NORMAL)
         {
@@ -74,14 +80,54 @@ namespace ocs2::mobile_manipulator
         }
         else if (mode_ == FSMMode::CHANGE)
         {
-            current_state_->exit();
-            current_state_ = next_state_;
-            current_state_->enter();
-            publishCurrentFsmState();
-            mode_ = FSMMode::NORMAL;
-            ctrl_interfaces_.fsm_command_ = 0;
+            if (current_state_->needsAsyncExit())
+            {
+                if (!async_exit_started_)
+                {
+                    current_state_->beginExit();
+                    async_exit_started_ = true;
+                    ctrl_comp_->holdLastSentPositions();
+                }
+                else if (current_state_->tryFinishExit())
+                {
+                    current_state_ = next_state_;
+                    current_state_->enter();
+                    publishCurrentFsmState();
+                    syncPoseTargetAcceptance();
+                    if (current_state_->state_name == FSMStateName::OCS2)
+                    {
+                        ctrl_comp_->publishCachedCurrentTargets();
+                    }
+                    async_exit_started_ = false;
+                    mode_ = FSMMode::NORMAL;
+                    ctrl_interfaces_.fsm_command_ = 0;
+                }
+                else
+                {
+                    ctrl_comp_->holdLastSentPositions();
+                }
+            }
+            else
+            {
+                current_state_->exit();
+                current_state_ = next_state_;
+                current_state_->enter();
+                publishCurrentFsmState();
+                syncPoseTargetAcceptance();
+                if (current_state_->state_name == FSMStateName::OCS2)
+                {
+                    ctrl_comp_->publishCachedCurrentTargets();
+                }
+                mode_ = FSMMode::NORMAL;
+                ctrl_interfaces_.fsm_command_ = 0;
+            }
         }
 
+        {
+            auto viz_scope = ctrl_comp_->rtScopeViz();
+            ctrl_comp_->maybeRequestVisualizationUpdate(time);
+        }
+        ctrl_comp_->endRtCycle(current_state_ ? current_state_->state_name_string : fsm);
         return controller_interface::return_type::OK;
     }
 
@@ -155,7 +201,9 @@ namespace ocs2::mobile_manipulator
                 const auto& pinocchio_model = ctrl_comp_->interface_->getPinocchioInterface().getModel();
                 gravity_compensation = std::make_shared<arms_controller_common::GravityCompensation>(pinocchio_model);
                 kinematics_ = std::make_shared<arms_controller_common::ArmKinematics>(pinocchio_model);
-                kinematics_->initializeFromParameters(joint_names_, left_ee_name_, right_ee_name_);
+                kinematics_->initializeFromParameters(
+                    joint_names_, left_ee_name_, right_ee_name_,
+                    ctrl_comp_->interface_->dual_arm_);
                 const std::string robot_name = get_node()->get_parameter("robot_name").as_string();
                 RCLCPP_INFO(get_node()->get_logger(),
                             "Gravity compensation initialized from OCS2 Pinocchio model");
@@ -206,7 +254,11 @@ namespace ocs2::mobile_manipulator
             auto_declare<std::string>("movej_interpolation_type", "linear");
             auto_declare<double>("movej_tanh_scale", 3.0);
             auto_declare<double>("movej_trajectory_duration", 3.0);
-            auto_declare<double>("movej_trajectory_blend_ratio", 0.0);
+            auto_declare<double>("movej_trajectory_blend_ratio", 0.2);
+            auto_declare<double>("movej_max_velocity", 2.0);
+            auto_declare<double>("movej_max_acceleration", 4.0);
+            auto_declare<double>("movej_max_jerk", 20.0);
+            auto_declare<bool>("movej_auto_extend_duration", true);
 
             state_list_.movej = std::make_shared<StateMoveJ>(
                 ctrl_interfaces_, get_node(), joint_names_, gravity_compensation);
@@ -220,6 +272,7 @@ namespace ocs2::mobile_manipulator
                 auto_declare<double>("waist_lifting_duration", 3.0);
                 auto_declare<std::vector<double>>("waist_lifting_default_parameter", {0.25, 1.0, 5.0});
                 auto_declare<std::vector<double>>("waist_turning_default_parameter", {0.25, 1.0, 5.0});
+                auto_declare<double>("waist_turning_direction", 1.0);
                 std::string waist_lifting_type = auto_declare<std::string>("waist_lifting_type", "three_joint");
                 if (waist_lifting_type == "three_joint")
                 {
@@ -265,9 +318,9 @@ namespace ocs2::mobile_manipulator
                 if (ctrl_comp_->interface_->isSelfCollisionEnabled())
                 {
                     state_list_.movej->setCollisionCheckCallback(
-                        [ctrl_comp = ctrl_comp_](double threshold)
+                        [ctrl_comp = ctrl_comp_](double /*threshold*/)
                         {
-                            return ctrl_comp && ctrl_comp->isCollisionDetected(threshold);
+                            return ctrl_comp && ctrl_comp->isSelfCollisionActive();
                         });
                     state_list_.movej->setCollisionEnabled(true);
                     state_list_.movej->setCollisionThreshold(
@@ -307,6 +360,25 @@ namespace ocs2::mobile_manipulator
             });
         state_list_.movej->setupJointTrajectoryAction("joint_trajectory_with_para");
         state_list_.movej->setupLinearTrajectoryAction("execute_linear");
+        if (ctrl_comp_ && ctrl_comp_->pose_reference_manager_ && state_list_.movej)
+        {
+            auto* const reference_manager = ctrl_comp_->pose_reference_manager_.get();
+            auto* const movej = state_list_.movej.get();
+            movej->setCartesianTfBuffer(reference_manager->getTfBuffer());
+            reference_manager->setStampedTargetHandlers(
+                [movej](const geometry_msgs::msg::PoseStamped& msg)
+                {
+                    movej->handleCartesianStampedTarget("left", msg);
+                },
+                [movej](const geometry_msgs::msg::PoseStamped& msg)
+                {
+                    movej->handleCartesianStampedTarget("right", msg);
+                },
+                [movej](const nav_msgs::msg::Path& msg)
+                {
+                    movej->handleDualCartesianStampedTarget(msg);
+                });
+        }
         state_list_.movej->setupCircleTrajectoryAction("execute_circle_use_ik");
 
         kinematics_service_ = get_node()->create_service<arms_ros2_control_msgs::srv::KinematicsService>(
@@ -430,7 +502,8 @@ namespace ocs2::mobile_manipulator
         if (ctrl_interfaces_.control_mode_ == ControlMode::MIX)
         {
             RCLCPP_INFO(get_node()->get_logger(),
-                        "Mixed control mode enabled - detected kp, kd, velocity, effort, position interfaces");
+                        "Mixed control mode enabled - detected position, velocity, effort interfaces"
+                        " (kp/kd optional)");
         }
         else
         {
@@ -439,6 +512,14 @@ namespace ocs2::mobile_manipulator
         }
 
         ctrl_interfaces_.initializeLastSentPositions();
+        // Visualization thread: whole controller active lifetime (HOLD/MOVEJ/OCS2).
+        {
+            const auto mpc_params = ocs2::controller_common::computeMpcExecutionParams(
+                static_cast<double>(ctrl_interfaces_.frequency_),
+                get_node()->get_parameter("mpc_frequency").as_int(),
+                get_node()->get_logger());
+            ctrl_comp_->startVisualizationThread(mpc_params.thread_sleep_ms, mpc_params.mpc_period_sec);
+        }
         // Initialize FSM
         current_state_ = state_list_.hold;
         current_state_->enter();
@@ -446,6 +527,7 @@ namespace ocs2::mobile_manipulator
         next_state_name_ = current_state_->state_name;
         mode_ = FSMMode::NORMAL;
         publishCurrentFsmState();
+        syncPoseTargetAcceptance();
 
         return CallbackReturn::SUCCESS;
     }
@@ -453,6 +535,10 @@ namespace ocs2::mobile_manipulator
     controller_interface::CallbackReturn Ocs2ArmController::on_deactivate(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
+        if (ctrl_comp_)
+        {
+            ctrl_comp_->stopVisualizationThread();
+        }
         release_interfaces();
         return CallbackReturn::SUCCESS;
     }
@@ -491,6 +577,15 @@ namespace ocs2::mobile_manipulator
             return state_list_.movej;
         default:
             return state_list_.invalid;
+        }
+    }
+
+    void Ocs2ArmController::syncPoseTargetAcceptance() const
+    {
+        if (ctrl_comp_ && ctrl_comp_->pose_reference_manager_ && current_state_)
+        {
+            ctrl_comp_->pose_reference_manager_->setAcceptingTargets(
+                current_state_->state_name == FSMStateName::OCS2);
         }
     }
 

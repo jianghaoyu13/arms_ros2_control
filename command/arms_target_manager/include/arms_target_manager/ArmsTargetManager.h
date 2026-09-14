@@ -44,7 +44,12 @@ namespace arms_ros2_control::command
             std::string frameId = "world",
             std::string markerFixedFrame = "base_footprint",
             double publishRate = 20.0,
-            const std::vector<int32_t>& disableAutoUpdateStates = {3},
+            const std::vector<int32_t>& disableAutoUpdateStates =
+#ifdef HAS_LINA_PLANNING
+                {3, 4},
+#else
+                {3},
+#endif
             double markerUpdateInterval = 0.05);
 
         ~ArmsTargetManager() = default;
@@ -62,6 +67,11 @@ namespace arms_ros2_control::command
 
         void updateMarkerPoseIncremental(
             const std::string& armType,
+            const std::array<double, 3>& positionDelta,
+            const std::array<double, 3>& rpyDelta,
+            bool publish = true);
+
+        bool updateBodyMarkerPoseIncremental(
             const std::array<double, 3>& positionDelta,
             const std::array<double, 3>& rpyDelta);
 
@@ -84,6 +94,16 @@ namespace arms_ros2_control::command
         bool shouldShowLeftArmMarker() const;
         bool shouldShowRightArmMarker() const;
         bool shouldShowBodyMarker() const;
+        bool shouldShowWbcHeadMarker() const;
+        bool shouldShowHeadMarker() const;
+        void setHeadVrActive(bool active);
+        int getCurrentBodyState() const;
+        int getCurrentHeadState() const { return head_state_; }
+        int getCurrentBaseState() const;
+        int getCurrentBimanualState() const;
+        int getCurrentLeftArmState() const;
+        int getCurrentRightArmState() const;
+        const std::string& getCurrentFsmState() const { return current_fsm_state_; }
 
         void markPendingChanges();
 
@@ -96,6 +116,11 @@ namespace arms_ros2_control::command
         void setCurrentPoseCallback(
             const std::string& armType,
             std::function<void(const geometry_msgs::msg::PoseStamped::ConstSharedPtr&)> callback);
+
+        void setWbcStateCallback(
+            std::function<void(
+                const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
+                callback);
 
         void currentTargetJointCallback(const std_msgs::msg::Float64MultiArray::ConstSharedPtr& msg);
 
@@ -129,8 +154,23 @@ namespace arms_ros2_control::command
             const sensor_msgs::msg::JointState::ConstSharedPtr& joint_msg);
 
         void updateBodyMarkerVisibility();
+        void updateHeadMarkerVisibility();
         void refreshArmMarkersFromLatestCurrentTargets();
         void refreshArmMarkersFromLatestCurrentPoses();
+
+        [[nodiscard]] bool isBimanualCoupled() const;
+
+        [[nodiscard]] bool shouldStreamPoseCommands() const;
+
+        void followCoupledRightMarker(
+            const geometry_msgs::msg::Pose& old_left_pose,
+            const geometry_msgs::msg::Pose& old_right_pose,
+            const geometry_msgs::msg::Pose& new_left_pose);
+
+        void followCoupledLeftMarker(
+            const geometry_msgs::msg::Pose& old_right_pose,
+            const geometry_msgs::msg::Pose& old_left_pose,
+            const geometry_msgs::msg::Pose& new_right_pose);
 
         static bool bodyJointTargetsChanged(
             const std::vector<double>& previous,
@@ -142,6 +182,8 @@ namespace arms_ros2_control::command
             const std::string& sourceFrameId,
             const std::string& targetFrameId) const;
 
+        void setServerPose(const std::string& name, const geometry_msgs::msg::Pose& pose);
+
         rclcpp::Node::SharedPtr node_;
         std::shared_ptr<interactive_markers::InteractiveMarkerServer> server_;
 
@@ -150,6 +192,9 @@ namespace arms_ros2_control::command
         rclcpp::Subscription<arms_ros2_control_msgs::msg::Inputs>::SharedPtr control_input_subscription_;
         rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr head_joint_state_subscription_;
         rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr wbc_state_subscriber_;
+        std::function<void(
+            const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
+            wbc_state_callback_;
         rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr body_joint_target_subscriber_;
 
         rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr dual_target_stamped_publisher_;
@@ -193,6 +238,11 @@ namespace arms_ros2_control::command
         int right_arm_state_{1};
         int bimanual_state_{0};
         int body_state_{0};
+        int head_state_{0};
+        int base_state_{
+            arms_ros2_control_msgs::msg::WbcCurrentState::BASE_LOCKED};
+        bool wbc_head_marker_visible_{false};
+        bool head_vr_active_{false};
 
         rclcpp::Time last_marker_update_time_;
         double marker_update_interval_;

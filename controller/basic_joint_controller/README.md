@@ -42,10 +42,18 @@ my_controller:
 
     # --- MoveJ ---
     movej_duration: 3.0
-    movej_interpolation_type: "tanh"  # "tanh" | "linear"
+    movej_interpolation_type: "tanh"  # "tanh" | "linear" | "doubles" | "none"
     movej_tanh_scale: 3.0
     movej_trajectory_duration: 3.0
     movej_trajectory_blend_ratio: 0.0
+    # target_joint_position (tanh / linear / doubles): duration is a lower bound.
+    # If the move would exceed these limits, duration is extended automatically.
+    # none is not affected. Set movej_auto_extend_duration: false to keep a fixed duration.
+    # joint_trajectory_with_para uses the same vel/acc/jerk when a waypoint omits those arrays.
+    movej_max_velocity: 2.0
+    movej_max_acceleration: 4.0    # doubles only
+    movej_max_jerk: 20.0           # doubles only
+    movej_auto_extend_duration: true
 
     # --- Dexterous hand / end-effector switch & percent control ---
     # Requires target_command_enabled: true
@@ -60,11 +68,33 @@ my_controller:
     waist_lifting_duration: 3.0
     waist_lifting_default_parameter: [0.25, 1.0, 5.0]  # [max_speed, accel, decel]
     waist_turning_default_parameter: [0.25, 1.0, 5.0]  # [max_speed, accel, decel]
+    # Absolute pose TF frames (used by waist_lifting_pose_absolute only)
+    # Defaults match FiveAges W2; override for robots without these link names.
+    waist_absolute_source_frame: "base_footprint"  # frame for absolute (x, z)
+    waist_absolute_target_frame: "body_base"       # frame for phi / relative planning
     # (three_joint only)
     waist_l1: 0.322
     waist_l2: 0.355
     waist_rotation_direction: [1.0, 1.0, 1.0]
     waist_angle_offset: [0.0, 0.0, 0.0]
+    # (single_joint only — e.g. ARX Lift / Lift2S prismatic column)
+    waist_single_joint_direction: 1.0
+    waist_single_joint_offset: 0.0
+    waist_single_joint_pitch_joint: "_no_pitch_"   # name not in joints → pitch disabled
+    waist_single_joint_pitch_direction: 1.0
+    waist_single_joint_pitch_offset: 0.0
+```
+
+Examples for non-W2 robots:
+
+```yaml
+# ARX Lift / Lift2S
+body_joint_controller:
+  ros__parameters:
+    waist_lifting_enabled: true
+    waist_lifting_type: single_joint
+    waist_absolute_source_frame: base_link
+    waist_absolute_target_frame: lift_link
 ```
 
 ---
@@ -75,17 +105,20 @@ State transitions are triggered by publishing to `/fsm_command` (`std_msgs/Int32
 
 | Value | Action |
 |---|---|
-| `1` | Switch to **HOME** |
-| `2` | Switch to **HOLD** |
-| `3` | Switch to **MOVEJ** |
+| `1` | Switch to **HOME** (only from HOLD) |
+| `2` | Switch to **HOLD** (from HOME / MOVEJ) |
+| `4` | Switch to **MOVEJ** (only from HOLD; canonical, same as the whole-body stack) |
+| `3` | Switch to **MOVEJ** (legacy alias for standalone use; on mixed OCS2/WBC stacks `3` means OCS2) |
 | `switch_command_base` (default `100`) | (HOME) Cycle to next configuration |
 | `switch_command_base + 1` (default `101`) | (HOME) Switch to configuration 0 |
 | `switch_command_base + 2` (default `102`) | (HOME) Switch to configuration 1 |
 | … | … |
 
+MOVEJ can only return to HOLD (`2`). Direct MOVEJ → HOME is rejected.
+
 ```bash
 ros2 topic pub --once /fsm_command std_msgs/msg/Int32 "data: 1"   # → HOME
-ros2 topic pub --once /fsm_command std_msgs/msg/Int32 "data: 3"   # → MOVEJ
+ros2 topic pub --once /fsm_command std_msgs/msg/Int32 "data: 4"   # → MOVEJ
 ```
 
 ---
@@ -99,6 +132,8 @@ All topics below are namespaced to the controller name (e.g. `/left_hand_control
 **Topic:** `/{controller_name}/target_joint_position`  
 **Type:** `std_msgs/Float64MultiArray`  
 **Active state:** MOVEJ
+
+For `tanh` / `linear` / `doubles`, `movej_duration` is a **lower bound**. Peak joint speed is limited by `movej_max_velocity` (default 2.0 rad/s); if that needs more time, duration is extended. `none` jumps to the target immediately and ignores this limit.
 
 ```bash
 ros2 topic pub --once /my_controller/target_joint_position \
@@ -186,8 +221,18 @@ ros2 topic pub --once /body_controller/waist_lifting_pose_relative \
 **Type:** `std_msgs/Float64MultiArray`  
 **Requires:** `waist_lifting_enabled: true`, active state: MOVEJ
 
-Semantics: `data: [x, z, phi]`. Position `(x, z)` is interpreted in `base_footprint`; `phi` is the planar angle in `body_base`, in radians.  
-The controller transforms the position into `body_base`, then computes a relative delta from the current `(x, z, phi)` before planning.
+Semantics: `data: [x, z, phi]`.
+
+| Field | Frame (default) | Notes |
+|---|---|---|
+| `(x, z)` | `waist_absolute_source_frame` (default `base_footprint`) | Absolute position in the source frame |
+| `phi` | planar angle about `waist_absolute_target_frame` (default `body_base`) | Radians |
+
+The controller looks up TF `source → target`, transforms `(x, z)` into the target frame, then computes a relative delta from the current waist pose before planning.
+
+Defaults match **FiveAges W2** (`base_footprint` / `body_base`). Robots without those links must override the parameters, e.g. ARX Lift / Lift2S: `base_link` / `lift_link`.
+
+Height-only commands (`waist_lifting`, `waist_lifting_command`, `target_joint_position`) do **not** use these frames.
 
 ```bash
 ros2 topic pub --once /body_controller/waist_lifting_pose_absolute \
@@ -230,13 +275,13 @@ Assuming controller name `my_controller`, joint name `j1`:
 | Topic | Type | Requires state | Notes |
 |---|---|---|---|
 | `/fsm_command` | `Int32` | any | FSM state/config switching |
-| `/my_controller/target_joint_position` | `Float64MultiArray` | MOVEJ | Direct joint targets |
+| `/my_controller/target_joint_position` | `Float64MultiArray` | MOVEJ | Direct joint targets; tanh/linear/doubles cap speed and may extend duration |
 | `/my_controller/target_joint_trajectory` | `JointTrajectory` | MOVEJ | Multi-waypoint trajectory |
 | `/my_controller/target_command` | `Int32` (0/1) | MOVEJ | Hand open/close switch |
 | `/my_controller/target_percent` | `Float64` (0~1) | MOVEJ | Hand proportional control |
 | `/my_controller/waist_lifting` | `Float64` | MOVEJ | Waist position delta |
 | `/my_controller/waist_lifting_pose_relative` | `Float64MultiArray` | MOVEJ | Waist local relative `[dx, dz, dphi]` |
-| `/my_controller/waist_lifting_pose_absolute` | `Float64MultiArray` | MOVEJ | Waist absolute target `[x, z, phi]` |
+| `/my_controller/waist_lifting_pose_absolute` | `Float64MultiArray` | MOVEJ | Absolute `[x, z, phi]` (TF frames configurable) |
 | `/my_controller/waist_lifting_command` | `Float64` | MOVEJ | Waist velocity factor |
 | `/my_controller/waist_turning_command` | `Float64` | MOVEJ | Waist turning velocity factor |
 
@@ -280,7 +325,10 @@ Both Home and MoveJ states support configurable interpolation:
   phase = tanh(t/T × scale)
   pos   = start + phase × (target − start)
   ```
-- **`linear`**: constant velocity
+  For `target_joint_position`, T is at least `movej_duration` and is extended so the initial peak speed stays within `movej_max_velocity`.
+- **`linear`**: constant velocity. Same duration floor / velocity cap as tanh for `target_joint_position`.
+- **`doubles`**: S-curve via lina_planning (vel/acc/jerk). `target_joint_position` uses the same duration-floor semantics.
+- **`none`**: jump to the target with no interpolation and no velocity cap.
 
 ### Thread Safety
 

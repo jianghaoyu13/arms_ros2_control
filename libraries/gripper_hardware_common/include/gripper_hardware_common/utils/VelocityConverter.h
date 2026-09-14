@@ -32,19 +32,43 @@ namespace gripper_hardware_common
             }
         };
 
-        /**
-         * @brief Changingtek 90 — VELOCITY_REG value used in Marvin stack (0–255 range).
-         */
-        class Changingtek90
+        /** @brief Changingtek VELOCITY_REG；默认 0–255，120S 等由调用方传入 max。 */
+        class Changingtek
         {
         public:
-            static constexpr int MAX_REGISTER_VALUE = 255;
+            static constexpr int DEFAULT_MAX_REGISTER_VALUE = 255;
+
+            static int normalizedToVelocityRegister(double normalized, int max_register_value)
+            {
+                normalized = std::clamp(normalized, 0.0, 1.0);
+                const int v = static_cast<int>(std::lround(normalized * static_cast<double>(max_register_value)));
+                return std::max(0, std::min(max_register_value, v));
+            }
 
             static int normalizedToVelocityRegister(double normalized)
             {
+                return normalizedToVelocityRegister(normalized, DEFAULT_MAX_REGISTER_VALUE);
+            }
+        };
+
+        using Changingtek90 = Changingtek;
+
+        /** @brief EincinX — speed register 0x4702, pulse/s (32-bit). */
+        class EincinX
+        {
+        public:
+            static constexpr int DEFAULT_MAX_SPEED = 500000;  // user: 0–500000
+
+            static uint32_t normalizedToSpeed(double normalized, int max_speed)
+            {
                 normalized = std::clamp(normalized, 0.0, 1.0);
-                const int v = static_cast<int>(std::lround(normalized * static_cast<double>(MAX_REGISTER_VALUE)));
-                return std::max(0, std::min(MAX_REGISTER_VALUE, v));
+                const auto speed = static_cast<uint32_t>(normalized * static_cast<double>(max_speed));
+                return std::max<uint32_t>(1, speed);
+            }
+
+            static uint32_t normalizedToSpeed(double normalized)
+            {
+                return normalizedToSpeed(normalized, DEFAULT_MAX_SPEED);
             }
         };
     };

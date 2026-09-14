@@ -23,15 +23,34 @@ int main(int argc, char** argv)
     std::string control_base_frame = node->declare_parameter("control_base_frame", "world");
     std::string marker_fixed_frame = node->declare_parameter("marker_fixed_frame", "base_link");
     std::string body_controller_name = node->declare_parameter("body_controller_name", "body_joint_controller");
-    double linear_scale = node->declare_parameter("linear_scale", 0.005);
-    double angular_scale = node->declare_parameter("angular_scale", 0.05);
+    double linear_scale = node->declare_parameter("linear_scale", 0.1);
+    double angular_scale = node->declare_parameter("angular_scale", 0.25);
+    double control_input_rate = node->declare_parameter("control_input_rate", 50.0);
     double vr_thumbstick_linear_scale = node->declare_parameter("vr_thumbstick_linear_scale", 0.005);
     double vr_thumbstick_angular_scale = node->declare_parameter("vr_thumbstick_angular_scale", 0.05);
     double vr_pose_scale = node->declare_parameter("vr_pose_scale", 1.0);
     // VR/头显参考link（通常为机器人头部link），可在各机器人target_manager.yaml中配置
     std::string reference_link = node->declare_parameter("reference_link", "head_link2");
+    // VR 末端目标计算所在的跟随坐标系
+    std::string vr_follow_frame =
+        node->declare_parameter("vr_follow_frame", "base_footprint");
+    if (vr_follow_frame.empty())
+    {
+        RCLCPP_WARN(
+            node->get_logger(),
+            "vr_follow_frame is empty; falling back to base_footprint");
+        vr_follow_frame = "base_footprint";
+    }
 
     bool enable_vr = node->declare_parameter("enable_vr", true);
+    bool enable_movej_cartesian_markers = node->declare_parameter(
+        "enable_movej_cartesian_markers",
+#ifdef HAS_LINA_PLANNING
+        true
+#else
+        false
+#endif
+    );
 
     // 获取 hand_controllers 参数（用于自动检测和验证）
     std::vector<std::string> hand_controllers = node->declare_parameter("hand_controllers", std::vector<std::string>());
@@ -95,22 +114,61 @@ int main(int argc, char** argv)
         RCLCPP_INFO(node->get_logger(),
                     "VR reference_link: %s (from target_manager.yaml, default=head_link2)",
                     reference_link.c_str());
+        RCLCPP_INFO(
+            node->get_logger(),
+            "VR follow frame: %s (used by VR target mapping)",
+            vr_follow_frame.c_str());
     }
 
     try
     {
         // 创建统一的目标位姿发布器（在所有模块之前创建，供 ArmMarker 和 VRInputHandler 共享）
         // 队列长度统一为 1，只关心最新的目标位姿
+        // 右臂发布器仅在双臂模式创建，避免单臂时广告 /right_target*
         auto pub_left_target = node->create_publisher<geometry_msgs::msg::Pose>("left_target", 1);
-        auto pub_left_target_stamped = node->create_publisher<geometry_msgs::msg::PoseStamped>("left_target/stamped", 1);
-        auto pub_right_target = node->create_publisher<geometry_msgs::msg::Pose>("right_target", 1);
-        auto pub_right_target_stamped = node->create_publisher<geometry_msgs::msg::PoseStamped>("right_target/stamped", 1);
+        auto pub_left_target_stamped =
+            node->create_publisher<geometry_msgs::msg::PoseStamped>("left_target/stamped", 1);
+        rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr pub_right_target;
+        rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_right_target_stamped;
+        if (dual_arm_mode)
+        {
+            pub_right_target = node->create_publisher<geometry_msgs::msg::Pose>("right_target", 1);
+            pub_right_target_stamped =
+                node->create_publisher<geometry_msgs::msg::PoseStamped>("right_target/stamped", 1);
+        }
 
-        RCLCPP_INFO(node->get_logger(), "✅ Created unified target pose publishers (queue_size=1)");
+        RCLCPP_INFO(node->get_logger(),
+                    "✅ Created unified target pose publishers (queue_size=1, dual_arm=%s)",
+                    dual_arm_mode ? "true" : "false");
+
+        const bool movej_cartesian_markers =
+#ifdef HAS_LINA_PLANNING
+            enable_movej_cartesian_markers;
+#else
+            false;
+#endif
+        if (enable_movej_cartesian_markers && !movej_cartesian_markers)
+        {
+            RCLCPP_WARN(
+                node->get_logger(),
+                "enable_movej_cartesian_markers is true but lina_planning is not compiled in; MOVEJ markers stay hidden");
+        }
+
+        std::vector<int32_t> disable_auto_update_states{3};
+        if (movej_cartesian_markers)
+        {
+            disable_auto_update_states.push_back(4);
+        }
+        RCLCPP_INFO(
+            node->get_logger(),
+            "Interactive arm markers: OCS2%s",
+            movej_cartesian_markers ? "+MOVEJ (IK MoveL)" : " only");
 
         auto target_manager = std::make_unique<ArmsTargetManager>(
             node, dual_arm_mode, control_base_frame, marker_fixed_frame,
-            20.0, std::vector<int32_t>{3}, 0.05);
+            20.0,
+            disable_auto_update_states,
+            0.05);
 
         // 初始化（传入统一的发布器）
         target_manager->initialize(pub_left_target, pub_left_target_stamped,
@@ -118,7 +176,7 @@ int main(int argc, char** argv)
 
         // 创建ControlInputHandler（传入hand_controllers参数）
         auto control_handler = std::make_unique<ControlInputHandler>(
-            node, target_manager.get(), linear_scale, angular_scale, hand_controllers);
+            node, target_manager.get(), linear_scale, angular_scale, control_input_rate, hand_controllers);
 
         // 创建VRInputHandler（如果启用，传入统一的发布器、hand_controllers 及 target_manager.yaml 的 scale 参数）
         std::unique_ptr<VRInputHandler> vr_handler = nullptr;
@@ -128,7 +186,7 @@ int main(int argc, char** argv)
             vr_handler = std::make_unique<VRInputHandler>(
                 node, target_manager.get(), pub_left_target, pub_right_target, hand_controllers,
                 vr_thumbstick_linear_scale, vr_thumbstick_angular_scale,
-                vr_pose_scale, reference_link);
+                vr_pose_scale, reference_link, vr_follow_frame);
         }
 
         // 创建 control input 订阅器（用于增量控制）
@@ -170,6 +228,16 @@ int main(int argc, char** argv)
         // ArmMarker 内部订阅了 current_pose，通过回调机制将原始消息转发给 VRInputHandler
         if (enable_vr && vr_handler)
         {
+            target_manager->setWbcStateCallback(
+                [vr_handler_ptr = vr_handler.get()](
+                    const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr& msg)
+                {
+                    if (vr_handler_ptr)
+                    {
+                        vr_handler_ptr->wbcStateCallback(msg);
+                    }
+                });
+
             // 左臂 current_pose 回调
             target_manager->setCurrentPoseCallback("left",
                 [vr_handler_ptr = vr_handler.get()](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)

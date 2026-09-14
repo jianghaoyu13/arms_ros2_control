@@ -9,6 +9,7 @@
 #include <Eigen/Geometry>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2/exceptions.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <cmath>
 #include <algorithm>
 #include <utility>
@@ -93,9 +94,162 @@ namespace arms_ros2_control::command
         return right_arm_state_ != 0;
     }
 
+    bool ArmsTargetManager::isBimanualCoupled() const
+    {
+        return dual_arm_mode_ &&
+            left_arm_marker_ &&
+            right_arm_marker_ &&
+            shouldShowLeftArmMarker() &&
+            shouldShowRightArmMarker() &&
+            (bimanual_state_ == arms_ros2_control_msgs::msg::WbcCurrentState::BIMANUAL_COUPLED);
+    }
+
+    bool ArmsTargetManager::shouldStreamPoseCommands() const
+    {
+        return current_mode_ == MarkerState::CONTINUOUS && current_controller_state_ != 4;
+    }
+
+    void ArmsTargetManager::followCoupledRightMarker(
+        const geometry_msgs::msg::Pose& old_left_pose,
+        const geometry_msgs::msg::Pose& old_right_pose,
+        const geometry_msgs::msg::Pose& new_left_pose)
+    {
+        if (!right_arm_marker_)
+        {
+            return;
+        }
+
+        const geometry_msgs::msg::Pose new_right_pose =
+            applyRelativePose(old_left_pose, old_right_pose, new_left_pose);
+        right_arm_marker_->setPose(new_right_pose);
+        if (server_ && isStateDisabled(current_controller_state_))
+        {
+            setServerPose(right_arm_marker_->getMarkerName(), new_right_pose);
+            markPendingChanges();
+        }
+    }
+
+    void ArmsTargetManager::followCoupledLeftMarker(
+        const geometry_msgs::msg::Pose& old_right_pose,
+        const geometry_msgs::msg::Pose& old_left_pose,
+        const geometry_msgs::msg::Pose& new_right_pose)
+    {
+        if (!left_arm_marker_)
+        {
+            return;
+        }
+
+        const geometry_msgs::msg::Pose new_left_pose =
+            applyRelativePose(old_right_pose, old_left_pose, new_right_pose);
+        left_arm_marker_->setPose(new_left_pose);
+        if (server_ && isStateDisabled(current_controller_state_))
+        {
+            setServerPose(left_arm_marker_->getMarkerName(), new_left_pose);
+            markPendingChanges();
+        }
+    }
+
     bool ArmsTargetManager::shouldShowBodyMarker() const
     {
-        return (current_controller_state_ == 3) && (body_state_ == 2);
+        return (current_controller_state_ == 3) && (body_state_ == 2) &&
+            head_state_ != arms_ros2_control_msgs::msg::WbcCurrentState::HEAD_FORWARD;
+    }
+
+    bool ArmsTargetManager::shouldShowWbcHeadMarker() const
+    {
+        return head_marker_ && head_marker_->isWbcEnabled() &&
+            current_controller_state_ == 3 &&
+            head_state_ == arms_ros2_control_msgs::msg::WbcCurrentState::HEAD_TRACKING;
+    }
+
+    bool ArmsTargetManager::shouldShowHeadMarker() const
+    {
+        return head_marker_ &&
+            (head_marker_->isLegacyEnabled() || shouldShowWbcHeadMarker());
+    }
+
+    void ArmsTargetManager::setHeadVrActive(bool active)
+    {
+        if (head_vr_active_ == active)
+        {
+            return;
+        }
+        head_vr_active_ = active;
+        if (head_marker_)
+        {
+            // Let final-target feedback update the display immediately after VR takeover.
+            head_marker_->clearCommandCooldown();
+        }
+        updateHeadMarkerVisibility();
+    }
+
+    void ArmsTargetManager::updateHeadMarkerVisibility()
+    {
+        if (!server_ || !head_marker_)
+        {
+            return;
+        }
+
+        const bool show_wbc = shouldShowWbcHeadMarker();
+        const bool show_legacy = head_marker_->isLegacyEnabled() && !show_wbc;
+        if (!show_wbc && !show_legacy)
+        {
+            server_->erase("head_target");
+            wbc_head_marker_visible_ = false;
+            markPendingChanges();
+            return;
+        }
+
+        if (show_wbc && !wbc_head_marker_visible_)
+        {
+            if (!head_marker_->syncPoseFromTf())
+            {
+                server_->erase("head_target");
+                markPendingChanges();
+                return;
+            }
+            head_marker_->clearCommandCooldown();
+        }
+
+        auto marker = buildMarker("head_target", "head");
+        server_->insert(marker);
+        server_->setCallback(
+            marker.name,
+            [this](const visualization_msgs::msg::InteractiveMarkerFeedback::ConstSharedPtr& feedback)
+            {
+                handleMarkerFeedback(feedback);
+            });
+        if (head_menu_handler_)
+        {
+            head_menu_handler_->apply(*server_, marker.name);
+        }
+        wbc_head_marker_visible_ = show_wbc;
+        markPendingChanges();
+    }
+
+    int ArmsTargetManager::getCurrentBodyState() const
+    {
+        return body_state_;
+    }
+
+    int ArmsTargetManager::getCurrentBaseState() const
+    {
+        return base_state_;
+    }
+
+    int ArmsTargetManager::getCurrentBimanualState() const
+    {
+        return bimanual_state_;
+    }
+
+    int ArmsTargetManager::getCurrentLeftArmState() const
+    {
+        return left_arm_state_;
+    }
+
+    int ArmsTargetManager::getCurrentRightArmState() const
+    {
+        return right_arm_state_;
     }
 
     void ArmsTargetManager::updateBodyMarkerVisibility()
@@ -143,22 +297,40 @@ namespace arms_ros2_control::command
         const int prev_right_arm_state = right_arm_state_;
         const int prev_bimanual_state = bimanual_state_;
         const int prev_body_state = body_state_;
+        const int prev_head_state = head_state_;
 
         left_arm_state_ = msg->left_arm_state;
         right_arm_state_ = msg->right_arm_state;
         bimanual_state_ = msg->bimanual_state;
         body_state_ = msg->body_state;
+        head_state_ = msg->head_state;
+        base_state_ = msg->base_state;
+
+        if (wbc_state_callback_)
+        {
+            wbc_state_callback_(msg);
+        }
 
         const bool bimanual_state_changed = (prev_bimanual_state != bimanual_state_);
 
         if (bimanual_state_changed)
         {
-            refreshArmMarkersFromLatestCurrentTargets();
+            if (left_arm_marker_)
+            {
+                left_arm_marker_->clearCommandCooldown();
+            }
+            if (right_arm_marker_)
+            {
+                right_arm_marker_->clearCommandCooldown();
+            }
+            // Prefer measured EE: during coupling the right arm tracks the constraint,
+            // not a possibly stale right_current_target / marker pose.
+            refreshArmMarkersFromLatestCurrentPoses();
         }
 
         if (prev_left_arm_state != left_arm_state_ ||
             prev_right_arm_state != right_arm_state_ ||
-            prev_body_state != body_state_)
+            prev_body_state != body_state_ || prev_head_state != head_state_)
         {
             updateMarkerShape();
             updateMenuVisibility();
@@ -205,7 +377,7 @@ namespace arms_ros2_control::command
                     return;
                 }
 
-                server_->setPose(marker_name, pose);
+                setServerPose(marker_name, pose);
                 markPendingChanges();
             });
 
@@ -240,7 +412,7 @@ namespace arms_ros2_control::command
                         return;
                     }
 
-                    server_->setPose(marker_name, pose);
+                    setServerPose(marker_name, pose);
                     markPendingChanges();
                 });
 
@@ -249,8 +421,20 @@ namespace arms_ros2_control::command
         }
 
         head_marker_ = std::make_shared<HeadMarker>(
-            node_, marker_factory_, tf_buffer_, marker_fixed_frame_, publish_rate_);
+            node_, marker_factory_, tf_buffer_, marker_fixed_frame_, control_base_frame_, publish_rate_,
+            "/head_joint_controller/target_joint_position",
+            [this](const std::string& marker_name, const geometry_msgs::msg::Pose& pose)
+            {
+                if (!server_ || !shouldShowWbcHeadMarker())
+                {
+                    return;
+                }
+                setServerPose(marker_name, pose);
+                markPendingChanges();
+            });
         head_marker_->initialize();
+        head_marker_->setWbcTargetStateCheckCallback(
+            [this]() { return shouldShowWbcHeadMarker(); });
 
         body_target_publisher_ =
             node_->create_publisher<geometry_msgs::msg::Pose>(
@@ -269,20 +453,25 @@ namespace arms_ros2_control::command
             body_target_publisher_,
             body_target_stamped_publisher_,
             "body_current_pose",
+            "body_current_target",
             publish_rate_,
-            [this](const std::string& marker_name, const geometry_msgs::msg::Pose& pose)
+            [this](const std::string& marker_name,
+                   const geometry_msgs::msg::Pose& pose)
             {
-                if (shouldShowBodyMarker())
+                if (!server_ || !shouldShowBodyMarker())
                 {
                     return;
                 }
 
-                (void)marker_name;
-                (void)pose;
+                setServerPose(marker_name, pose);
+                markPendingChanges();
             });
 
         body_marker_->setStateCheckCallback(
             [this]() { return !shouldShowBodyMarker(); });
+
+        body_marker_->setTargetStateCheckCallback(
+            [this]() { return shouldShowBodyMarker(); });
 
         server_ = std::make_shared<interactive_markers::InteractiveMarkerServer>(
             "arms_target_manager", node_);
@@ -317,7 +506,7 @@ namespace arms_ros2_control::command
             initMarker("right_arm_target", "right_arm", right_menu_handler_);
         }
 
-        if (head_marker_ && head_marker_->isEnabled())
+        if (head_marker_ && head_marker_->isLegacyEnabled())
         {
             initMarker("head_target", "head", head_menu_handler_);
         }
@@ -378,9 +567,21 @@ namespace arms_ros2_control::command
 
         if (markerType == "head")
         {
-            if (head_marker_ && head_marker_->isEnabled())
+            if (shouldShowHeadMarker())
             {
-                return head_marker_->createMarker(name, head_marker_->getPose(), enable_interaction);
+                const bool wbc = shouldShowWbcHeadMarker();
+                auto marker = head_marker_->createMarker(
+                    name, head_marker_->getPose(), wbc || enable_interaction, wbc, current_mode_);
+                if (head_vr_active_)
+                {
+                    // Keep the visible arrow; the factory's disabled mode hides it too.
+                    marker.controls.erase(std::remove_if(marker.controls.begin(), marker.controls.end(),
+                        [](const auto& control) {
+                            return control.interaction_mode !=
+                                visualization_msgs::msg::InteractiveMarkerControl::NONE;
+                        }), marker.controls.end());
+                }
+                return marker;
             }
             visualization_msgs::msg::InteractiveMarker empty_marker;
             empty_marker.name = name;
@@ -411,6 +612,13 @@ namespace arms_ros2_control::command
     void ArmsTargetManager::handleMarkerFeedback(
         const visualization_msgs::msg::InteractiveMarkerFeedback::ConstSharedPtr& feedback)
     {
+        if (feedback->event_type == visualization_msgs::msg::InteractiveMarkerFeedback::KEEP_ALIVE ||
+            feedback->event_type == visualization_msgs::msg::InteractiveMarkerFeedback::MENU_SELECT ||
+            feedback->event_type == visualization_msgs::msg::InteractiveMarkerFeedback::BUTTON_CLICK)
+        {
+            return;
+        }
+
         std::string source_frame_id = feedback->header.frame_id;
         std::string marker_name = feedback->marker_name;
 
@@ -426,11 +634,7 @@ namespace arms_ros2_control::command
 
             const geometry_msgs::msg::Pose old_left_pose = left_arm_marker_->getPose();
             geometry_msgs::msg::Pose old_right_pose;
-            const bool can_follow_right =
-                (dual_arm_mode_ &&
-                 right_arm_marker_ &&
-                 shouldShowRightArmMarker() &&
-                 bimanual_state_ == arms_ros2_control_msgs::msg::WbcCurrentState::BIMANUAL_COUPLED);
+            const bool can_follow_right = isBimanualCoupled();
             if (can_follow_right)
             {
                 old_right_pose = right_arm_marker_->getPose();
@@ -439,20 +643,12 @@ namespace arms_ros2_control::command
             geometry_msgs::msg::Pose new_pose = left_arm_marker_->handleFeedback(feedback, source_frame_id);
             left_arm_marker_->setPose(new_pose);
 
-            // 单次发布 + 双臂耦合：仅做本地marker联动，不自动下发控制命令
-            if (current_mode_ == MarkerState::SINGLE_SHOT && can_follow_right)
+            if (can_follow_right)
             {
-                const geometry_msgs::msg::Pose new_right_pose =
-                    applyRelativePose(old_left_pose, old_right_pose, new_pose);
-                right_arm_marker_->setPose(new_right_pose);
-                if (server_ && isStateDisabled(current_controller_state_))
-                {
-                    server_->setPose(right_arm_marker_->getMarkerName(), new_right_pose);
-                    markPendingChanges();
-                }
+                followCoupledRightMarker(old_left_pose, old_right_pose, new_pose);
             }
 
-            if (current_mode_ == MarkerState::CONTINUOUS)
+            if (shouldStreamPoseCommands())
             {
                 left_arm_marker_->publishTargetPose();
                 if (body_marker_ && shouldShowBodyMarker())
@@ -470,10 +666,7 @@ namespace arms_ros2_control::command
 
             const geometry_msgs::msg::Pose old_right_pose = right_arm_marker_->getPose();
             geometry_msgs::msg::Pose old_left_pose;
-            const bool can_follow_left =
-                (left_arm_marker_ &&
-                 shouldShowLeftArmMarker() &&
-                 bimanual_state_ == arms_ros2_control_msgs::msg::WbcCurrentState::BIMANUAL_COUPLED);
+            const bool can_follow_left = isBimanualCoupled();
             if (can_follow_left)
             {
                 old_left_pose = left_arm_marker_->getPose();
@@ -482,20 +675,12 @@ namespace arms_ros2_control::command
             geometry_msgs::msg::Pose new_pose = right_arm_marker_->handleFeedback(feedback, source_frame_id);
             right_arm_marker_->setPose(new_pose);
 
-            // 单次发布 + 双臂耦合：仅做本地marker联动，不自动下发控制命令
-            if (current_mode_ == MarkerState::SINGLE_SHOT && can_follow_left)
+            if (can_follow_left)
             {
-                const geometry_msgs::msg::Pose new_left_pose =
-                    applyRelativePose(old_right_pose, old_left_pose, new_pose);
-                left_arm_marker_->setPose(new_left_pose);
-                if (server_ && isStateDisabled(current_controller_state_))
-                {
-                    server_->setPose(left_arm_marker_->getMarkerName(), new_left_pose);
-                    markPendingChanges();
-                }
+                followCoupledLeftMarker(old_right_pose, old_left_pose, new_pose);
             }
 
-            if (current_mode_ == MarkerState::CONTINUOUS)
+            if (shouldStreamPoseCommands())
             {
                 right_arm_marker_->publishTargetPose();
                 if (body_marker_ && shouldShowBodyMarker())
@@ -506,7 +691,21 @@ namespace arms_ros2_control::command
         }
         else if (marker_name == "head_target")
         {
-            if (head_marker_ && head_marker_->isEnabled())
+            if (head_vr_active_)
+            {
+                return;
+            }
+            if (shouldShowWbcHeadMarker())
+            {
+                head_marker_->setPose(transformed_pose);
+                setServerPose(marker_name, transformed_pose);
+                markPendingChanges();
+                if (shouldStreamPoseCommands())
+                {
+                    head_marker_->publishTargetPose();
+                }
+            }
+            else if (head_marker_ && head_marker_->isLegacyEnabled())
             {
                 geometry_msgs::msg::Pose clamped_pose = transformed_pose;
                 bool was_clamped = head_marker_->clampPoseRotation(clamped_pose);
@@ -514,11 +713,11 @@ namespace arms_ros2_control::command
 
                 if (was_clamped && server_ && isStateDisabled(current_controller_state_))
                 {
-                    server_->setPose(marker_name, clamped_pose);
+                    setServerPose(marker_name, clamped_pose);
                     markPendingChanges();
                 }
 
-                if (current_mode_ == MarkerState::CONTINUOUS)
+                if (shouldStreamPoseCommands())
                 {
                     head_marker_->publishTargetJointAngles();
                 }
@@ -534,7 +733,7 @@ namespace arms_ros2_control::command
             geometry_msgs::msg::Pose new_pose = body_marker_->handleFeedback(feedback, source_frame_id);
             body_marker_->setPose(new_pose);
 
-            if (current_mode_ == MarkerState::CONTINUOUS)
+            if (shouldStreamPoseCommands())
             {
                 body_marker_->publishTargetPose();
             }
@@ -549,6 +748,13 @@ namespace arms_ros2_control::command
 
     void ArmsTargetManager::togglePublishMode()
     {
+        if (current_controller_state_ == 4)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Continuous publish is not available in MOVEJ; use 发送目标 for a one-shot IK MoveL");
+            return;
+        }
+
         const MarkerState previous_mode = current_mode_;
 
         if (current_mode_ == MarkerState::SINGLE_SHOT)
@@ -588,7 +794,15 @@ namespace arms_ros2_control::command
 
         if (marker_type == "head")
         {
-            if (head_marker_ && head_marker_->isEnabled())
+            if (head_vr_active_)
+            {
+                return;
+            }
+            if (shouldShowWbcHeadMarker())
+            {
+                head_marker_->publishTargetPose(true, true);
+            }
+            else if (head_marker_ && head_marker_->isLegacyEnabled())
             {
                 head_marker_->publishTargetJointAngles(true);
             }
@@ -802,13 +1016,7 @@ namespace arms_ros2_control::command
             server_->erase("right_arm_target");
         }
 
-        if (head_marker_ && head_marker_->isEnabled())
-        {
-            auto headMarker = buildMarker("head_target", "head");
-            server_->insert(headMarker);
-            server_->setCallback(headMarker.name, markerCallback);
-            head_menu_handler_->apply(*server_, headMarker.name);
-        }
+        updateHeadMarkerVisibility();
 
         if (body_marker_ && shouldShowBodyMarker())
         {
@@ -836,7 +1044,7 @@ namespace arms_ros2_control::command
             right_menu_handler_->apply(*server_, "right_arm_target");
         }
 
-        if (head_marker_ && head_marker_->isEnabled())
+        if (shouldShowHeadMarker())
         {
             head_menu_handler_->apply(*server_, "head_target");
         }
@@ -872,7 +1080,7 @@ namespace arms_ros2_control::command
                 }
             }
 
-            if (head_marker_ && head_marker_->isEnabled())
+            if (shouldShowHeadMarker())
             {
                 head_menu_handler_->setVisible(head_send_handle_, false);
             }
@@ -901,7 +1109,7 @@ namespace arms_ros2_control::command
                 right_menu_handler_->setVisible(right_both_handle_, show_both);
             }
 
-            if (head_marker_ && head_marker_->isEnabled())
+            if (shouldShowHeadMarker())
             {
                 head_menu_handler_->setVisible(head_send_handle_, true);
             }
@@ -910,6 +1118,24 @@ namespace arms_ros2_control::command
             {
                 body_menu_handler_->setVisible(body_send_handle_, true);
             }
+        }
+
+        const bool show_continuous_toggle = current_controller_state_ != 4;
+        if (left_arm_marker_ && shouldShowLeftArmMarker())
+        {
+            left_menu_handler_->setVisible(left_toggle_handle_, show_continuous_toggle);
+        }
+        if (dual_arm_mode_ && right_arm_marker_ && shouldShowRightArmMarker())
+        {
+            right_menu_handler_->setVisible(right_toggle_handle_, show_continuous_toggle);
+        }
+        if (shouldShowHeadMarker())
+        {
+            head_menu_handler_->setVisible(head_toggle_handle_, show_continuous_toggle);
+        }
+        if (body_marker_ && shouldShowBodyMarker())
+        {
+            body_menu_handler_->setVisible(body_toggle_handle_, show_continuous_toggle);
         }
 
         if (left_arm_marker_ && shouldShowLeftArmMarker())
@@ -921,7 +1147,7 @@ namespace arms_ros2_control::command
             right_menu_handler_->reApply(*server_);
         }
 
-        if (head_marker_ && head_marker_->isEnabled())
+        if (shouldShowHeadMarker())
         {
             head_menu_handler_->reApply(*server_);
         }
@@ -934,7 +1160,7 @@ namespace arms_ros2_control::command
 
     void ArmsTargetManager::createPublishersAndSubscribers()
     {
-        if (head_marker_ && head_marker_->isEnabled())
+        if (head_marker_ && head_marker_->isLegacyEnabled())
         {
             head_joint_state_subscription_ = node_->create_subscription<sensor_msgs::msg::JointState>(
                 "/joint_states", 10, [this](const sensor_msgs::msg::JointState::ConstSharedPtr msg)
@@ -1034,7 +1260,7 @@ namespace arms_ros2_control::command
         {
             if (left_arm_marker_->refreshFromLatestCurrentPose())
             {
-                server_->setPose(left_arm_marker_->getMarkerName(), left_arm_marker_->getPose());
+                setServerPose(left_arm_marker_->getMarkerName(), left_arm_marker_->getPose());
                 refreshed_any = true;
             }
         }
@@ -1043,7 +1269,7 @@ namespace arms_ros2_control::command
         {
             if (right_arm_marker_->refreshFromLatestCurrentPose())
             {
-                server_->setPose(right_arm_marker_->getMarkerName(), right_arm_marker_->getPose());
+                setServerPose(right_arm_marker_->getMarkerName(), right_arm_marker_->getPose());
                 refreshed_any = true;
             }
         }
@@ -1067,7 +1293,7 @@ namespace arms_ros2_control::command
         {
             if (left_arm_marker_->refreshFromLatestCurrentTarget())
             {
-                server_->setPose(left_arm_marker_->getMarkerName(), left_arm_marker_->getPose());
+                setServerPose(left_arm_marker_->getMarkerName(), left_arm_marker_->getPose());
                 refreshed_any = true;
             }
         }
@@ -1076,7 +1302,7 @@ namespace arms_ros2_control::command
         {
             if (right_arm_marker_->refreshFromLatestCurrentTarget())
             {
-                server_->setPose(right_arm_marker_->getMarkerName(), right_arm_marker_->getPose());
+                setServerPose(right_arm_marker_->getMarkerName(), right_arm_marker_->getPose());
                 refreshed_any = true;
             }
         }
@@ -1105,6 +1331,11 @@ namespace arms_ros2_control::command
             current_fsm_state_ = new_state;
             current_controller_state_ = command;
 
+            if (command == 4 && current_mode_ == MarkerState::CONTINUOUS)
+            {
+                current_mode_ = MarkerState::SINGLE_SHOT;
+            }
+
             updateMarkerShape();
             updateMenuVisibility();
             updateBodyMarkerVisibility();
@@ -1126,10 +1357,18 @@ namespace arms_ros2_control::command
         }
     }
 
+    void ArmsTargetManager::setWbcStateCallback(
+        std::function<void(
+            const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
+            callback)
+    {
+        wbc_state_callback_ = std::move(callback);
+    }
+
     void ArmsTargetManager::updateHeadMarkerFromTopic(
         const sensor_msgs::msg::JointState::ConstSharedPtr& joint_msg)
     {
-        if (!head_marker_ || !head_marker_->isEnabled())
+        if (!head_marker_ || !head_marker_->isLegacyEnabled())
         {
             return;
         }
@@ -1142,7 +1381,7 @@ namespace arms_ros2_control::command
         geometry_msgs::msg::Pose updated_pose = head_marker_->updateFromJointState(
             joint_msg, isStateDisabled(current_controller_state_));
 
-        server_->setPose("head_target", updated_pose);
+        setServerPose("head_target", updated_pose);
         markPendingChanges();
     }
 
@@ -1185,6 +1424,10 @@ namespace arms_ros2_control::command
 
     void ArmsTargetManager::markerUpdateTimerCallback()
     {
+        if (shouldShowWbcHeadMarker() && !wbc_head_marker_visible_)
+        {
+            updateHeadMarkerVisibility();
+        }
         if (pending_changes_.exchange(false, std::memory_order_acq_rel))
         {
             if (server_)
@@ -1221,8 +1464,28 @@ namespace arms_ros2_control::command
         }
         catch (const tf2::TransformException& ex)
         {
+            RCLCPP_WARN_THROTTLE(
+                node_->get_logger(), *node_->get_clock(), 2000,
+                "Failed to transform pose from '%s' to '%s': %s (using untransformed pose)",
+                sourceFrameId.c_str(), targetFrameId.c_str(), ex.what());
             return pose;
         }
+    }
+
+    void ArmsTargetManager::setServerPose(
+        const std::string& name,
+        const geometry_msgs::msg::Pose& pose)
+    {
+        if (!server_)
+        {
+            return;
+        }
+
+        std_msgs::msg::Header header;
+        header.frame_id = marker_fixed_frame_;
+        header.stamp.sec = 0;
+        header.stamp.nanosec = 0;
+        server_->setPose(name, pose, header);
     }
 
     void ArmsTargetManager::setMarkerPose(
@@ -1253,6 +1516,16 @@ namespace arms_ros2_control::command
             return;
         }
 
+        const geometry_msgs::msg::Pose old_pose = arm_marker->getPose();
+        geometry_msgs::msg::Pose old_opposite_pose;
+        const bool coupled = isBimanualCoupled();
+        if (coupled)
+        {
+            old_opposite_pose = (armType == "left")
+                ? right_arm_marker_->getPose()
+                : left_arm_marker_->getPose();
+        }
+
         geometry_msgs::msg::Pose new_pose;
         new_pose.position = position;
         new_pose.orientation = orientation;
@@ -1260,11 +1533,20 @@ namespace arms_ros2_control::command
 
         if (server_ && isStateDisabled(current_controller_state_))
         {
-            server_->setPose(arm_marker->getMarkerName(), new_pose);
+            setServerPose(arm_marker->getMarkerName(), new_pose);
             markPendingChanges();
         }
 
-        if (current_mode_ == MarkerState::CONTINUOUS)
+        if (coupled && armType == "left")
+        {
+            followCoupledRightMarker(old_pose, old_opposite_pose, new_pose);
+        }
+        else if (coupled && armType == "right")
+        {
+            followCoupledLeftMarker(old_pose, old_opposite_pose, new_pose);
+        }
+
+        if (shouldStreamPoseCommands())
         {
             arm_marker->publishTargetPose();
         }
@@ -1273,7 +1555,8 @@ namespace arms_ros2_control::command
     void ArmsTargetManager::updateMarkerPoseIncremental(
         const std::string& armType,
         const std::array<double, 3>& positionDelta,
-        const std::array<double, 3>& rpyDelta)
+        const std::array<double, 3>& rpyDelta,
+        bool publish)
     {
         if (!isStateDisabled(current_controller_state_))
         {
@@ -1305,7 +1588,16 @@ namespace arms_ros2_control::command
             return;
         }
 
-        geometry_msgs::msg::Pose current_pose = arm_marker->getPose();
+        const geometry_msgs::msg::Pose old_pose = arm_marker->getPose();
+        geometry_msgs::msg::Pose old_opposite_pose;
+        const bool coupled = isBimanualCoupled();
+        if (coupled)
+        {
+            old_opposite_pose = (armType == "left")
+                ? right_arm_marker_->getPose()
+                : left_arm_marker_->getPose();
+        }
+        geometry_msgs::msg::Pose current_pose = old_pose;
 
         current_pose.position.x += positionDelta[0];
         current_pose.position.y += positionDelta[1];
@@ -1339,14 +1631,78 @@ namespace arms_ros2_control::command
 
         if (server_)
         {
-            server_->setPose(arm_marker->getMarkerName(), current_pose);
+            setServerPose(arm_marker->getMarkerName(), current_pose);
             markPendingChanges();
         }
 
-        if (current_mode_ == MarkerState::CONTINUOUS)
+        if (coupled && armType == "left")
+        {
+            followCoupledRightMarker(old_pose, old_opposite_pose, current_pose);
+        }
+        else if (coupled && armType == "right")
+        {
+            followCoupledLeftMarker(old_pose, old_opposite_pose, current_pose);
+        }
+
+        if (publish && shouldStreamPoseCommands())
         {
             arm_marker->publishTargetPose();
         }
+    }
+
+    bool ArmsTargetManager::updateBodyMarkerPoseIncremental(
+        const std::array<double, 3>& positionDelta,
+        const std::array<double, 3>& rpyDelta)
+    {
+        if (!body_marker_ || !shouldShowBodyMarker())
+        {
+            return false;
+        }
+
+        geometry_msgs::msg::Pose current_pose = body_marker_->getPose();
+
+        current_pose.position.x += positionDelta[0];
+        current_pose.position.y += positionDelta[1];
+        current_pose.position.z += positionDelta[2];
+
+        if (std::abs(rpyDelta[0]) > 0.001 || std::abs(rpyDelta[1]) > 0.001 || std::abs(rpyDelta[2]) > 0.001)
+        {
+            Eigen::Quaterniond current_quat(
+                current_pose.orientation.w,
+                current_pose.orientation.x,
+                current_pose.orientation.y,
+                current_pose.orientation.z
+            );
+
+            Eigen::AngleAxisd rollAngle(rpyDelta[0], Eigen::Vector3d::UnitX());
+            Eigen::AngleAxisd pitchAngle(rpyDelta[1], Eigen::Vector3d::UnitY());
+            Eigen::AngleAxisd yawAngle(rpyDelta[2], Eigen::Vector3d::UnitZ());
+
+            Eigen::Quaterniond rotationIncrement = yawAngle * pitchAngle * rollAngle;
+
+            current_quat = rotationIncrement * current_quat;
+            current_quat.normalize();
+
+            current_pose.orientation.w = current_quat.w();
+            current_pose.orientation.x = current_quat.x();
+            current_pose.orientation.y = current_quat.y();
+            current_pose.orientation.z = current_quat.z();
+        }
+
+        body_marker_->setPose(current_pose);
+
+        if (server_)
+        {
+            setServerPose(body_marker_->getMarkerName(), current_pose);
+            markPendingChanges();
+        }
+
+        if (shouldStreamPoseCommands())
+        {
+            body_marker_->publishTargetPose();
+        }
+
+        return true;
     }
 
     geometry_msgs::msg::Pose ArmsTargetManager::getMarkerPose(const std::string& armType) const

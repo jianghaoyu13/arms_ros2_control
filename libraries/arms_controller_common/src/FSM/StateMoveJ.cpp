@@ -8,6 +8,8 @@
 #include <sstream>
 #include <string>
 #include <std_msgs/msg/int32.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
 // // planners/kinematics required for cartesian moveL support
 // #include "lina_planning/planning/path_planner/movel.h"
@@ -35,6 +37,16 @@ namespace
         }
 
         return true;
+    }
+
+    bool isJointInPrefixGroup(const std::string& joint_name, const std::string& prefix)
+    {
+        if (prefix == "body")
+        {
+            return joint_name == "lift_joint" || joint_name.find("body") == 0;
+        }
+
+        return joint_name.find(prefix) == 0;
     }
 }
 
@@ -95,6 +107,7 @@ namespace arms_controller_common
         if (node_)
         {
             declareCartesianDefaultParameters();
+            declareMoveJVelocityParameters();
             current_target_joint_publisher_ =
                 arms_controller_common::utils::getOrCreateCurrentTargetJointPublisher(node_);
             fsm_command_publisher_ = node_->create_publisher<std_msgs::msg::Int32>(
@@ -124,7 +137,110 @@ namespace arms_controller_common
         trajectory_manager_.setTrajectoryDuration(node_->get_parameter("movej_trajectory_duration").as_double());
         trajectory_manager_.setCommonJointBlendRatios(node_->get_parameter("movej_trajectory_blend_ratio").as_double());
         trajectory_manager_.setControllerFrequency(ctrl_interfaces_.frequency_);
+        updateMoveJVelocityParameters();
         updateCartesianDefaults();
+    }
+
+    void StateMoveJ::declareMoveJVelocityParameters()
+    {
+        auto declare_double = [this](const std::string& name, double default_value)
+        {
+            if (!node_->has_parameter(name))
+            {
+                node_->declare_parameter<double>(name, default_value);
+            }
+        };
+        auto declare_bool = [this](const std::string& name, bool default_value)
+        {
+            if (!node_->has_parameter(name))
+            {
+                node_->declare_parameter<bool>(name, default_value);
+            }
+        };
+
+        declare_double("movej_max_velocity", movej_max_velocity_);
+        declare_double("movej_max_acceleration", movej_max_acceleration_);
+        declare_double("movej_max_jerk", movej_max_jerk_);
+        declare_bool("movej_auto_extend_duration", movej_auto_extend_duration_);
+    }
+
+    void StateMoveJ::updateMoveJVelocityParameters()
+    {
+        movej_max_velocity_ = std::max(1e-6, node_->get_parameter("movej_max_velocity").as_double());
+        movej_max_acceleration_ = std::max(1e-6, node_->get_parameter("movej_max_acceleration").as_double());
+        movej_max_jerk_ = std::max(1e-6, node_->get_parameter("movej_max_jerk").as_double());
+        movej_auto_extend_duration_ = node_->get_parameter("movej_auto_extend_duration").as_bool();
+        trajectory_manager_.setDefaultJointMotionLimits(
+            movej_max_velocity_, movej_max_acceleration_, movej_max_jerk_);
+    }
+
+    double StateMoveJ::resolveTargetJointDuration(
+        const std::vector<double>& start_pos,
+        const std::vector<double>& target_pos,
+        double requested) const
+    {
+        if (!movej_auto_extend_duration_ || interpolation_type_ == InterpolationType::NONE)
+        {
+            return requested;
+        }
+
+        constexpr double kEps = 1e-9;
+        const double vmax = std::max(movej_max_velocity_, kEps);
+        double max_delta = 0.0;
+        const size_t n = std::min(start_pos.size(), target_pos.size());
+        for (size_t i = 0; i < n; ++i)
+        {
+            max_delta = std::max(max_delta, std::abs(target_pos[i] - start_pos[i]));
+        }
+
+        double t_min = 0.0;
+        if (interpolation_type_ == InterpolationType::TANH)
+        {
+            const double scale = tanh_scale_ > 0.0 ? tanh_scale_ : 3.0;
+            t_min = scale * max_delta / vmax;
+        }
+        else
+        {
+            // LINEAR, and DOUBLES falling back to LINEAR without lina_planning
+            t_min = max_delta / vmax;
+        }
+
+        const double actual = std::max(requested, t_min);
+        if (actual > requested + 1e-6)
+        {
+            RCLCPP_INFO_THROTTLE(
+                node_->get_logger(), *node_->get_clock(), 2000,
+                "MoveJ duration extended from %.3fs to %.3fs to satisfy limits",
+                requested, actual);
+        }
+        return actual;
+    }
+
+    bool StateMoveJ::initTargetJointPositionInterpolation(
+        const std::vector<double>& start_pos,
+        const std::vector<double>& target_pos)
+    {
+        if (interpolation_type_ == InterpolationType::NONE)
+        {
+            return trajectory_manager_.initSingleNode(
+                start_pos, target_pos, duration_, interpolation_type_,
+                ctrl_interfaces_.frequency_, tanh_scale_);
+        }
+
+        if (interpolation_type_ == InterpolationType::DOUBLES &&
+            JointTrajectoryManager::isDoublesAvailable())
+        {
+            return trajectory_manager_.initSingleNode(
+                start_pos, target_pos, duration_, interpolation_type_,
+                ctrl_interfaces_.frequency_, tanh_scale_,
+                movej_auto_extend_duration_,
+                movej_max_velocity_, movej_max_acceleration_, movej_max_jerk_);
+        }
+
+        const double actual = resolveTargetJointDuration(start_pos, target_pos, duration_);
+        return trajectory_manager_.initSingleNode(
+            start_pos, target_pos, actual, interpolation_type_,
+            ctrl_interfaces_.frequency_, tanh_scale_);
     }
 
     void StateMoveJ::declareCartesianDefaultParameters()
@@ -253,6 +369,8 @@ namespace arms_controller_common
 
     void StateMoveJ::enter()
     {
+        updateParam();
+
         // Mark state as active
         {
             std::lock_guard lock(target_mutex_);
@@ -281,20 +399,20 @@ namespace arms_controller_common
         std::lock_guard lock(target_mutex_);
         if (has_target_ && target_pos_.size() == start_pos_.size())
         {
-            // Initialize trajectory manager
-            trajectory_manager_.initSingleNode(
-                start_pos_,
-                target_pos_,
-                duration_,
-                interpolation_type_,
-                ctrl_interfaces_.frequency_,
-                tanh_scale_
-            );
-            interpolation_active_ = true;
-            RCLCPP_INFO(node_->get_logger(),
-                        "Starting interpolation to target position over %.1f seconds (type=%s)",
-                        duration_,
-                        toString(interpolation_type_));
+            if (initTargetJointPositionInterpolation(start_pos_, target_pos_))
+            {
+                interpolation_active_ = true;
+                RCLCPP_INFO(node_->get_logger(),
+                            "Starting interpolation to target position over %.1f seconds (type=%s)",
+                            trajectory_manager_.getPlanningTime(),
+                            toString(interpolation_type_));
+            }
+            else
+            {
+                interpolation_active_ = false;
+                RCLCPP_WARN(node_->get_logger(),
+                            "Failed to initialize MOVEJ interpolation on enter; waiting for a new target");
+            }
         }
         else
         {
@@ -333,7 +451,7 @@ namespace arms_controller_common
         }
     }
 
-    void StateMoveJ::run(const rclcpp::Time& /*time*/, const rclcpp::Duration& period)
+    void StateMoveJ::run(const rclcpp::Time& time, const rclcpp::Duration& period)
     {
         std::lock_guard lock(target_mutex_);
 
@@ -362,6 +480,20 @@ namespace arms_controller_common
         // 优先处理腰部升降（与转向互斥）
         if (waist_lifting_active_ && waist_lifting_planer_)
         {
+            if (active_waist_lifting_pose_goal_ && waist_lifting_pose_action_active_ &&
+                active_waist_lifting_pose_goal_->is_canceling())
+            {
+                waist_lifting_active_ = false;
+                waist_lifting_debug_print_active_ = false;
+                waist_lifting_planer_->setCurrentVelToZero();
+                motion_mode_ = MotionMode::MOVEJ;
+                refreshHoldPositions();
+                finishWaistLiftingPoseAction(
+                    false,
+                    WaistLiftingPoseAction::Result::ERROR_CANCELED,
+                    "goal canceled");
+                return;
+            }
             std::vector<double> next_waist_pos;
 
             if (waist_lifting_planer_->calNextPoint(next_waist_pos))
@@ -373,10 +505,46 @@ namespace arms_controller_common
 
                     waist_positions = applyWaistJointLimits(waist_positions);
 
-                    for (size_t i = 0; i < waist_joint_count_ &&
-                         i < ctrl_interfaces_.joint_position_command_interface_.size(); i++)
+                    if (!waist_lifting_planer_->isBodyThreeJoint())
                     {
-                        ctrl_interfaces_.setJointPositionCommand(i, waist_positions[i]);
+                        if (waist_positions.size() >= 1 &&
+                            waist_lift_joint_index_ < ctrl_interfaces_.joint_position_command_interface_.size())
+                        {
+                            ctrl_interfaces_.setJointPositionCommand(
+                                waist_lift_joint_index_, waist_positions[0]);
+                        }
+
+                        if (waist_positions.size() >= 2 && waist_single_joint_has_pitch_ &&
+                            waist_pitch_joint_index_ < ctrl_interfaces_.joint_position_command_interface_.size())
+                        {
+                            ctrl_interfaces_.setJointPositionCommand(
+                                waist_pitch_joint_index_, waist_positions[1]);
+                        }
+
+                        for (size_t i = 0; i < ctrl_interfaces_.joint_position_command_interface_.size(); ++i)
+                        {
+                            if (i == waist_lift_joint_index_ ||
+                                (waist_single_joint_has_pitch_ && i == waist_pitch_joint_index_))
+                            {
+                                continue;
+                            }
+                            ctrl_interfaces_.setJointPositionCommand(
+                                i, ctrl_interfaces_.last_sent_joint_positions_[i]);
+                        }
+                    }
+                    else
+                    {
+                        for (size_t i = 0; i < waist_joint_count_ &&
+                             i < ctrl_interfaces_.joint_position_command_interface_.size(); i++)
+                        {
+                            ctrl_interfaces_.setJointPositionCommand(i, waist_positions[i]);
+                        }
+
+                        for (size_t i = waist_joint_count_;
+                             i < ctrl_interfaces_.joint_position_command_interface_.size(); i++)
+                        {
+                            ctrl_interfaces_.setJointPositionCommand(i, ctrl_interfaces_.last_sent_joint_positions_[i]);
+                        }
                     }
 
                     if (waist_lifting_debug_print_active_)
@@ -390,12 +558,6 @@ namespace arms_controller_common
                         RCLCPP_INFO(node_->get_logger(), "%s", oss.str().c_str());
 
                     }
-                    // 仅让腰部关节参与本次升降，其他关节保持上一周期已下发命令，防止被旧轨迹/插值意外改写。
-                    for (size_t i = waist_joint_count_;
-                         i < ctrl_interfaces_.joint_position_command_interface_.size(); i++)
-                    {
-                        ctrl_interfaces_.setJointPositionCommand(i, ctrl_interfaces_.last_sent_joint_positions_[i]);
-                    }
 
                     //实时更新当前位置，避免因为奇异而停止
                     target_pos_ = ctrl_interfaces_.last_sent_joint_positions_;
@@ -404,11 +566,16 @@ namespace arms_controller_common
                     // Waist lifting is continuous speed planning; publish the updated
                     // commanded joint target each cycle so observers can track it.
                     publishCurrentTargetJoint(target_pos_);
+                    publishWaistLiftingPoseFeedback();
 
                     if (waist_lifting_planer_->isMotionOver())
                     {
                         if (pending_waist_motion_)
                         {
+                            finishWaistLiftingPoseAction(
+                                false,
+                                WaistLiftingPoseAction::Result::ERROR_CANCELED,
+                                "preempted by a new waist motion");
                             auto apply = std::move(pending_waist_motion_);
                             pending_waist_motion_ = nullptr;
                             apply();
@@ -419,6 +586,12 @@ namespace arms_controller_common
                         motion_mode_ = MotionMode::MOVEJ;
                         maintainCommandFromLastSent();
                         has_target_ = false;
+                        finishWaistLiftingPoseAction(
+                            true,
+                            WaistLiftingPoseAction::Result::ERROR_NONE,
+                            waist_lifting_pose_reachable_
+                                ? "target reached"
+                                : "target clamped and planned target reached");
                         RCLCPP_INFO(node_->get_logger(),
                                     "waist lifting trajectory completed, returning to MOVEJ mode");
                     }
@@ -440,6 +613,10 @@ namespace arms_controller_common
                 waist_lifting_debug_print_active_ = false;
                 waist_lifting_planer_->setCurrentVelToZero(); //奇异了，报错停止，然后把当前实际的速度设为0
                 motion_mode_ = MotionMode::MOVEJ;
+                finishWaistLiftingPoseAction(
+                    false,
+                    WaistLiftingPoseAction::Result::ERROR_RUNTIME_FAILED,
+                    "failed to calculate next waist lifting point");
                 RCLCPP_WARN(node_->get_logger(), "Failed to calculate next waist lifting point");
             }
 
@@ -515,6 +692,7 @@ namespace arms_controller_common
             std::vector<double> next_joint_pos;
 
             // 获取下一个关节位置
+            cartesian_manager_.setSampleStamp(time.seconds());
             if (cartesian_manager_.getNextJointPos(next_joint_pos))
             {
                 std::vector<double> full_joint_pos = mapToFullJointPositions(
@@ -559,8 +737,10 @@ namespace arms_controller_common
                     RCLCPP_ERROR(node_->get_logger(),
                                  "MoveL joint position size mismatch: expected %zu, got %zu",
                                  expected_size, next_joint_pos.size());
+                    refreshHoldPositions();
                     move_cartesian_active_ = false;
                     motion_mode_ = MotionMode::MOVEJ;
+                    cartesian_manager_.clearPlanner();
                     finishLinearAction(false, false, "MoveL joint position size mismatch");
                     finishCircleAction(false, false, "MoveC joint position size mismatch");
                 }
@@ -575,6 +755,7 @@ namespace arms_controller_common
                 refreshHoldPositions();
                 move_cartesian_active_ = false;
                 motion_mode_ = MotionMode::MOVEJ;
+                cartesian_manager_.clearPlanner();
                 RCLCPP_WARN(node_->get_logger(), "%s", error_msg.c_str());
                 finishLinearAction(false, false, error_msg);
                 finishCircleAction(false, false, error_msg);
@@ -617,6 +798,57 @@ namespace arms_controller_common
             maintainCommandFromLastSent();
             return;
         }
+        else if (interpolation_type_ == InterpolationType::NONE)
+        {
+            if (hold_positions_.size() != ctrl_interfaces_.joint_position_command_interface_.size())
+            {
+                refreshHoldPositions();
+            }
+
+            for (size_t i = 0; i < ctrl_interfaces_.joint_position_command_interface_.size() &&
+                 i < target_pos_.size(); ++i)
+            {
+                double position_to_set = target_pos_[i];
+                if (use_prefix_filter_ && i < joint_mask_.size() && !joint_mask_[i])
+                {
+                    position_to_set = (i < hold_positions_.size())
+                                          ? hold_positions_[i]
+                                          : ((i < start_pos_.size()) ? start_pos_[i] : 0.0);
+                }
+                ctrl_interfaces_.setJointPositionCommand(i, position_to_set);
+            }
+
+            refreshHoldPositions();
+            target_pos_ = ctrl_interfaces_.last_sent_joint_positions_;
+            start_pos_ = target_pos_;
+            has_target_ = false;
+            interpolation_active_ = false;
+            trajectory_manager_.reset();
+
+            // In force control mode, calculate static torques (same as interpolation path)
+            if (ctrl_interfaces_.control_mode_ == ControlMode::MIX && gravity_compensation_)
+            {
+                // Get commanded joint positions
+                std::vector<double> commanded_positions;
+                for (auto i : ctrl_interfaces_.joint_position_command_interface_)
+                {
+                    auto value = i.get().get_optional();
+                    commanded_positions.push_back(value.value_or(0.0));
+                }
+
+                // Calculate static torques
+                std::vector<double> static_torques =
+                    gravity_compensation_->calculateStaticTorques(commanded_positions);
+
+                // Set effort commands
+                for (size_t i = 0; i < ctrl_interfaces_.joint_force_command_interface_.size() &&
+                     i < static_torques.size(); ++i)
+                {
+                    std::ignore = ctrl_interfaces_.joint_force_command_interface_[i].get().set_value(static_torques[i]);
+                }
+            }
+            return;
+        }
         else if (!interpolation_active_)
         {
             start_pos_.clear();
@@ -636,13 +868,7 @@ namespace arms_controller_common
                 return;
             }
 
-            if (!trajectory_manager_.initSingleNode(
-                    start_pos_,
-                    target_pos_,
-                    duration_,
-                    interpolation_type_,
-                    ctrl_interfaces_.frequency_,
-                    tanh_scale_))
+            if (!initTargetJointPositionInterpolation(start_pos_, target_pos_))
             {
                 RCLCPP_WARN(node_->get_logger(),
                             "Failed to initialize MOVEJ interpolation for target joint position; holding last sent joint position. joint_count=%zu, interpolation_type=%s",
@@ -654,8 +880,10 @@ namespace arms_controller_common
             }
 
             interpolation_active_ = true;
-            RCLCPP_INFO(node_->get_logger(),
-                        "Target position received, starting interpolation from last sent position");
+            RCLCPP_DEBUG(node_->get_logger(),
+                         "Target position received, starting interpolation from last sent position over %.3f seconds (type=%s)",
+                         trajectory_manager_.getPlanningTime(),
+                         toString(interpolation_type_));
         }
 
         // Get next trajectory point from unified manager (works for both single and multi-node)
@@ -784,6 +1012,15 @@ namespace arms_controller_common
                 finishJointTrajectoryAction(true, false, "Joint trajectory completed successfully");
             }
         }
+        else if (trajectory_manager_.isCompleted())
+        {
+            refreshHoldPositions();
+            target_pos_ = ctrl_interfaces_.last_sent_joint_positions_;
+            start_pos_ = target_pos_;
+            trajectory_manager_.reset();
+            interpolation_active_ = false;
+            has_target_ = false;
+        }
 
         // In force control mode, calculate static torques
         if (ctrl_interfaces_.control_mode_ == ControlMode::MIX && gravity_compensation_)
@@ -836,6 +1073,10 @@ namespace arms_controller_common
         finishLinearAction(false, false, "StateMoveJ exited before MoveL trajectory completed");
         finishCircleAction(false, false, "StateMoveJ exited before MoveC trajectory completed");
         finishJointTrajectoryAction(false, false, "StateMoveJ exited before joint trajectory completed");
+        finishWaistLiftingPoseAction(
+            false,
+            WaistLiftingPoseAction::Result::ERROR_RUNTIME_FAILED,
+            "StateMoveJ exited before waist lifting pose completed");
 
         last_waist_factor_ = 0.0;
         last_waist_turning_factor_ = 0.0;
@@ -952,6 +1193,10 @@ namespace arms_controller_common
         finishLinearAction(false, false, "MoveL preempted for stop-to-zero");
         finishCircleAction(false, false, "MoveC preempted for stop-to-zero");
         finishJointTrajectoryAction(false, false, "Joint trajectory preempted for stop-to-zero");
+        finishWaistLiftingPoseAction(
+            false,
+            WaistLiftingPoseAction::Result::ERROR_RUNTIME_FAILED,
+            "waist lifting pose preempted for stop-to-zero");
 
         waist_lifting_active_ = false;
         waist_turning_active_ = false;
@@ -1039,7 +1284,7 @@ namespace arms_controller_common
         }
         else
         {
-            RCLCPP_INFO(node_->get_logger(), "Updated pending motion while stop-to-zero is active");
+            RCLCPP_DEBUG(node_->get_logger(), "Updated pending motion while stop-to-zero is active");
         }
     }
 
@@ -1054,7 +1299,24 @@ namespace arms_controller_common
         if (!next_positions.empty() &&
             next_positions.size() == ctrl_interfaces_.joint_position_command_interface_.size())
         {
-            if (waist_joint_count_ > 0 && next_positions.size() >= waist_joint_count_)
+            if (waist_lifting_planer_ && !waist_lifting_planer_->isBodyThreeJoint() &&
+                waist_joint_count_ > 0)
+            {
+                std::vector<double> waist_positions(
+                    next_positions.begin(), next_positions.begin() + waist_joint_count_);
+                waist_positions = applyWaistJointLimits(waist_positions);
+                if (waist_positions.size() >= 1 &&
+                    waist_lift_joint_index_ < next_positions.size())
+                {
+                    next_positions[waist_lift_joint_index_] = waist_positions[0];
+                }
+                if (waist_positions.size() >= 2 && waist_single_joint_has_pitch_ &&
+                    waist_pitch_joint_index_ < next_positions.size())
+                {
+                    next_positions[waist_pitch_joint_index_] = waist_positions[1];
+                }
+            }
+            else if (waist_joint_count_ > 0 && next_positions.size() >= waist_joint_count_)
             {
                 std::vector<double> waist_positions(
                     next_positions.begin(), next_positions.begin() + waist_joint_count_);
@@ -1094,10 +1356,9 @@ namespace arms_controller_common
 
     FSMStateName StateMoveJ::checkChange()
     {
+        // MOVEJ 只能回到 HOLD；HOME 必须经 HOLD，与 FSMStateTransitionValidator 一致
         switch (ctrl_interfaces_.fsm_command_)
         {
-        case 1:
-            return FSMStateName::HOME;
         case 2:
             return FSMStateName::HOLD;
         default:
@@ -1261,8 +1522,7 @@ namespace arms_controller_common
         size_t matching_count = 0;
         for (size_t i = 0; i < joint_names_.size(); ++i)
         {
-            // Check if joint name starts with the prefix
-            if (joint_names_[i].find(prefix) == 0)
+            if (isJointInPrefixGroup(joint_names_[i], prefix))
             {
                 joint_mask_[i] = true;
                 matching_count++;
@@ -1317,20 +1577,19 @@ namespace arms_controller_common
 
         for (const auto& joint_name : joint_names_)
         {
-            // Check if joint name starts with prefix (case-sensitive)
-            if (joint_name.find("left") == 0)
+            if (isJointInPrefixGroup(joint_name, "left"))
             {
                 has_left = true;
             }
-            if (joint_name.find("right") == 0)
+            if (isJointInPrefixGroup(joint_name, "right"))
             {
                 has_right = true;
             }
-            if (joint_name.find("body") == 0)
+            if (isJointInPrefixGroup(joint_name, "body"))
             {
                 has_body = true;
             }
-            if (joint_name.find("head") == 0)
+            if (isJointInPrefixGroup(joint_name, "head"))
             {
                 has_head = true;
             }
@@ -1798,6 +2057,186 @@ namespace arms_controller_common
         waist_lifting_duration_ = node_->get_parameter("waist_lifting_duration").as_double();
     }
 
+    void StateMoveJ::setupWaistAbsoluteTransform(
+        const std::shared_ptr<tf2_ros::Buffer>& tf_buffer,
+        const std::string& source_frame,
+        const std::string& target_frame)
+    {
+        waist_absolute_tf_buffer_ = tf_buffer;
+        waist_absolute_source_frame_ = source_frame.empty() ? "base_footprint" : source_frame;
+        waist_absolute_target_frame_ = target_frame.empty() ? "body_base" : target_frame;
+        RCLCPP_INFO(node_->get_logger(),
+                    "Waist absolute transform configured: %s -> %s",
+                    waist_absolute_source_frame_.c_str(),
+                    waist_absolute_target_frame_.c_str());
+    }
+
+    bool StateMoveJ::getCurrentWaistPoseForCommand(
+        const Eigen::VectorXd& current_angles,
+        Eigen::Vector3d& current_pose,
+        std::string& error_message) const
+    {
+        if (!waist_lifting_planer_)
+        {
+            error_message = "waist lifting planner is not available";
+            return false;
+        }
+
+        if (waist_lifting_planer_->isBodyThreeJoint())
+        {
+            if (current_angles.size() < 3)
+            {
+                error_message = "cannot compute current THREE_JOINT waist pose: expected at least 3 waist joints";
+                return false;
+            }
+
+            Eigen::Vector3d angles3d(current_angles(0), current_angles(1), current_angles(2));
+            if (!waist_lifting_planer_->calculateThreeJointEndpointXzPhi(angles3d, current_pose))
+            {
+                error_message = "failed to compute current THREE_JOINT waist pose";
+                return false;
+            }
+            return true;
+        }
+
+        if (current_angles.size() < 1)
+        {
+            error_message = "cannot compute current SINGLE_JOINT waist pose: expected at least 1 waist joint";
+            return false;
+        }
+
+        double height = 0.0;
+        if (!waist_lifting_planer_->calculateSingleJointHeight(current_angles(0), height))
+        {
+            error_message = "failed to compute current SINGLE_JOINT waist height";
+            return false;
+        }
+
+        double phi = 0.0;
+        if (current_angles.size() >= 2)
+        {
+            if (!waist_lifting_planer_->calculateSingleJointPhi(current_angles(1), phi))
+            {
+                error_message = "failed to compute current SINGLE_JOINT waist phi";
+                return false;
+            }
+        }
+
+        current_pose = Eigen::Vector3d(0.0, height, phi);
+        return true;
+    }
+
+    bool StateMoveJ::resolveWaistAbsoluteTargetToBodyBase(
+        const Eigen::Vector3d& source_xz_phi,
+        Eigen::Vector3d& body_base_xz_phi,
+        std::string& error_message) const
+    {
+        if (!waist_absolute_tf_buffer_)
+        {
+            error_message = "waist absolute TF buffer is not configured";
+            return false;
+        }
+
+        geometry_msgs::msg::PointStamped target_source;
+        target_source.header.frame_id = waist_absolute_source_frame_;
+        target_source.header.stamp = rclcpp::Time(0);
+        target_source.point.x = source_xz_phi.x();
+        target_source.point.y = 0.0;
+        target_source.point.z = source_xz_phi.y();
+
+        try
+        {
+            const auto transform = waist_absolute_tf_buffer_->lookupTransform(
+                waist_absolute_target_frame_,
+                waist_absolute_source_frame_,
+                tf2::TimePointZero);
+
+            geometry_msgs::msg::PointStamped target_body;
+            tf2::doTransform(target_source, target_body, transform);
+            if (std::abs(target_body.point.y) > 1.0e-4)
+            {
+                RCLCPP_WARN(node_->get_logger(),
+                            "Transformed waist absolute target has non-zero y in %s: %.6f; using x/z only",
+                            waist_absolute_target_frame_.c_str(), target_body.point.y);
+            }
+
+            body_base_xz_phi = Eigen::Vector3d(target_body.point.x, target_body.point.z, source_xz_phi.z());
+            return true;
+        }
+        catch (const tf2::TransformException& ex)
+        {
+            error_message = std::string("failed to transform waist absolute target from ") +
+                waist_absolute_source_frame_ + " to " + waist_absolute_target_frame_ + ": " + ex.what();
+            return false;
+        }
+    }
+
+    bool StateMoveJ::resolveWaistPoseGoalToDelta(
+        uint8_t mode,
+        const Eigen::Vector3d& input_xz_phi,
+        const Eigen::VectorXd& current_angles,
+        Eigen::Vector3d& lifting_delta,
+        Eigen::Vector3d& requested_target,
+        std::string& error_message) const
+    {
+        Eigen::Vector3d current_pose(0.0, 0.0, 0.0);
+        if (!getCurrentWaistPoseForCommand(current_angles, current_pose, error_message))
+        {
+            return false;
+        }
+
+        const bool three_joint = waist_lifting_planer_ && waist_lifting_planer_->isBodyThreeJoint();
+        if (mode == WaistLiftingPoseAction::Goal::MODE_RELATIVE)
+        {
+            if (three_joint)
+            {
+                lifting_delta = input_xz_phi;
+                requested_target = current_pose + lifting_delta;
+            }
+            else
+            {
+                lifting_delta = Eigen::Vector3d(0.0, input_xz_phi.y(), input_xz_phi.z());
+                requested_target = Eigen::Vector3d(
+                    0.0,
+                    current_pose.y() + input_xz_phi.y(),
+                    current_pose.z() + input_xz_phi.z());
+            }
+            return true;
+        }
+
+        if (mode == WaistLiftingPoseAction::Goal::MODE_ABSOLUTE)
+        {
+            if (three_joint)
+            {
+                Eigen::Vector3d body_target(0.0, 0.0, 0.0);
+                if (!resolveWaistAbsoluteTargetToBodyBase(input_xz_phi, body_target, error_message))
+                {
+                    return false;
+                }
+                lifting_delta = body_target - current_pose;
+                requested_target = body_target;
+            }
+            else
+            {
+                const Eigen::Vector3d single_input(0.0, input_xz_phi.y(), input_xz_phi.z());
+                Eigen::Vector3d body_target(0.0, 0.0, 0.0);
+                if (!resolveWaistAbsoluteTargetToBodyBase(single_input, body_target, error_message))
+                {
+                    return false;
+                }
+                lifting_delta = Eigen::Vector3d(
+                    0.0,
+                    body_target.y() - current_pose.y(),
+                    input_xz_phi.z() - current_pose.z());
+                requested_target = Eigen::Vector3d(0.0, body_target.y(), input_xz_phi.z());
+            }
+            return true;
+        }
+
+        error_message = "invalid waist lifting pose mode";
+        return false;
+    }
+
     bool StateMoveJ::moveWaistLifting(const Eigen::Vector3d& lifting_delta)
     {
         if (!waist_lifting_planer_)
@@ -1848,33 +2287,30 @@ namespace arms_controller_common
             RCLCPP_WARN(node_->get_logger(), "Waist lifting planner not initialized");
             return false;
         }
-        if (!waist_lifting_planer_->isBodyThreeJoint())
-        {
-            RCLCPP_WARN(node_->get_logger(),
-                        "Absolute waist x/z/phi target is only supported for THREE_JOINT waist lifting");
-            return false;
-        }
 
         Eigen::VectorXd current_angles = getCurrentWaistAngles();
-        if (current_angles.size() < 3)
+        Eigen::Vector3d current_pose(0.0, 0.0, 0.0);
+        std::string error_message;
+        if (!getCurrentWaistPoseForCommand(current_angles, current_pose, error_message))
         {
-            RCLCPP_WARN(node_->get_logger(),
-                        "Cannot compute current waist x/z/phi: expected at least 3 waist joints, got %ld",
-                        current_angles.size());
+            RCLCPP_WARN(node_->get_logger(), "%s", error_message.c_str());
             return false;
         }
 
-        Eigen::Vector3d angles3d(current_angles(0), current_angles(1), current_angles(2));
-        Eigen::Vector3d current_pose;
-        if (!waist_lifting_planer_->calculateThreeJointEndpointXzPhi(angles3d, current_pose))
+        Eigen::Vector3d lifting_delta(0.0, 0.0, 0.0);
+        if (waist_lifting_planer_->isBodyThreeJoint())
         {
-            RCLCPP_WARN(node_->get_logger(), "Failed to calculate current waist x/z/phi in body_base");
-            return false;
+            lifting_delta = target_xz_phi - current_pose;
+        }
+        else
+        {
+            lifting_delta = Eigen::Vector3d(0.0, target_xz_phi.y() - current_pose.y(), 0.0);
         }
 
-        const Eigen::Vector3d lifting_delta = target_xz_phi - current_pose;
         RCLCPP_INFO(node_->get_logger(),
-                    "Waist absolute target in body_base: target=(%.4f, %.4f, %.4f), current=(%.4f, %.4f, %.4f), delta=(%.4f, %.4f, %.4f)",
+                    "Waist absolute target in %s: type=%s, target=(%.4f, %.4f, %.4f), current=(%.4f, %.4f, %.4f), delta=(%.4f, %.4f, %.4f)",
+                    waist_absolute_target_frame_.c_str(),
+                    waist_lifting_planer_->isBodyThreeJoint() ? "THREE_JOINT" : "SINGLE_JOINT",
                     target_xz_phi(0), target_xz_phi(1), target_xz_phi(2),
                     current_pose(0), current_pose(1), current_pose(2),
                     lifting_delta(0), lifting_delta(1), lifting_delta(2));
@@ -1917,7 +2353,8 @@ namespace arms_controller_common
         }
         else if (!waist_lifting_planer_->isBodyThreeJoint() && current_angles.size() >= 1)
         {
-            Eigen::Vector3d angles3d(current_angles(0), 0.0, 0.0);
+            const double current_pitch_angle = current_angles.size() >= 2 ? current_angles(1) : 0.0;
+            Eigen::Vector3d angles3d(current_angles(0), current_pitch_angle, 0.0);
 
             if (!waist_lifting_planer_->initTargetLiftingLength(
                 angles3d, lifting_delta, waist_lifting_duration_, waist_control_period))
@@ -2060,7 +2497,8 @@ namespace arms_controller_common
         }
         else if (!waist_lifting_planer_->isBodyThreeJoint() && current_angles.size() >= 1)
         {
-            angles3d << current_angles(0), 0.0, 0.0;
+            const double current_pitch_angle = current_angles.size() >= 2 ? current_angles(1) : 0.0;
+            angles3d << current_angles(0), current_pitch_angle, 0.0;
         }
         else
         {
@@ -2208,7 +2646,7 @@ namespace arms_controller_common
 
         double clamped_factor = std::clamp(factor, -1.0, 1.0);
         double speedj_time = 100000000.0;
-        double target_speed = clamped_factor * default_waist_turning_para_(0);
+        double target_speed = clamped_factor * waist_turning_direction_ * default_waist_turning_para_(0);
         if (std::fabs(clamped_factor) < waist_factor_epsilon_)
         {
             speedj_time = 0.0;
@@ -2254,6 +2692,7 @@ namespace arms_controller_common
                 node_->get_parameter("waist_turning_default_parameter").as_double_array();
             default_waist_lifting_para_ << waist_lifting_para[0], waist_lifting_para[1], waist_lifting_para[2];
             default_waist_turning_para_ << waist_turning_para[0], waist_turning_para[1], waist_turning_para[2];
+            waist_turning_direction_ = node_->get_parameter("waist_turning_direction").as_double();
             RCLCPP_INFO(node_->get_logger(), "Waist lifting type: %s", waist_lifting_type_.c_str());
             if (waist_lifting_type_ == "three_joint")
             {
@@ -2287,8 +2726,30 @@ namespace arms_controller_common
             }
             else
             {
-                waist_joint_count_ = 1;
+                waist_joint_count_ = 2;
                 waist_lifting_planer_->setBodyJointThreeJointType(false);
+
+                const double single_joint_direction =
+                    node_->get_parameter("waist_single_joint_direction").as_double();
+                const double single_joint_offset =
+                    node_->get_parameter("waist_single_joint_offset").as_double();
+                waist_lifting_planer_->setSingleJointParameter(
+                    single_joint_direction, single_joint_offset);
+
+                waist_single_joint_pitch_joint_name_ =
+                    node_->get_parameter("waist_single_joint_pitch_joint").as_string();
+                const double single_joint_pitch_direction =
+                    node_->get_parameter("waist_single_joint_pitch_direction").as_double();
+                const double single_joint_pitch_offset =
+                    node_->get_parameter("waist_single_joint_pitch_offset").as_double();
+                waist_lifting_planer_->setSingleJointPitchParameter(
+                    single_joint_pitch_direction, single_joint_pitch_offset);
+
+                RCLCPP_INFO(node_->get_logger(),
+                            "Waist lifting planner set: SINGLE_JOINT type, lift_direction=%.3f, lift_offset=%.3f, pitch_joint=%s, pitch_direction=%.3f, pitch_offset=%.3f",
+                            single_joint_direction, single_joint_offset,
+                            waist_single_joint_pitch_joint_name_.c_str(),
+                            single_joint_pitch_direction, single_joint_pitch_offset);
             }
         }
         catch (const std::exception& e)
@@ -2302,7 +2763,44 @@ namespace arms_controller_common
         {
             waist_joint_names_.push_back(joint_names_[i]);
         }
-        if (joint_names_.size() > waist_joint_count_)
+        waist_lift_joint_index_ = 0;
+        waist_pitch_joint_index_ = 0;
+        waist_single_joint_has_pitch_ = false;
+
+        if (!waist_lifting_planer_->isBodyThreeJoint())
+        {
+            auto find_joint_index = [this](const std::string& joint_name, size_t& index) {
+                const auto it = std::find(joint_names_.begin(), joint_names_.end(), joint_name);
+                if (it == joint_names_.end())
+                {
+                    return false;
+                }
+                index = static_cast<size_t>(std::distance(joint_names_.begin(), it));
+                return true;
+            };
+
+            if (!joint_names_.empty())
+            {
+                waist_lift_joint_index_ = 0;
+            }
+
+            if (find_joint_index(waist_single_joint_pitch_joint_name_, waist_pitch_joint_index_))
+            {
+                waist_single_joint_has_pitch_ = true;
+            }
+            else
+            {
+                RCLCPP_WARN(node_->get_logger(),
+                            "waist_single_joint_pitch_joint '%s' not found; single_joint phi will be disabled",
+                            waist_single_joint_pitch_joint_name_.c_str());
+            }
+        }
+
+        if (waist_lifting_planer_ && !waist_lifting_planer_->isBodyThreeJoint())
+        {
+            waist_turning_joint_index_ = (joint_names_.size() > 1) ? 1 : 0;
+        }
+        else if (joint_names_.size() > waist_joint_count_)
         {
             waist_turning_joint_index_ = waist_joint_count_;
         }
@@ -2352,22 +2850,51 @@ namespace arms_controller_common
                             "Waist lifting limits updated from joint limits manager (THREE_JOINT)");
             }
         }
-        else if (!waist_lifting_planer_->isBodyThreeJoint() && !waist_joint_names_.empty())
+        else if (!waist_lifting_planer_->isBodyThreeJoint() && !joint_names_.empty())
         {
-            // 从joint_limits_manager获取单关节限制
-            const std::string& joint_name = waist_joint_names_[0];
-            if (joint_limits_manager_->hasLimits(joint_name))
+            const std::string& lift_joint_name = joint_names_[waist_lift_joint_index_];
+            if (joint_limits_manager_->hasLimits(lift_joint_name))
             {
-                JointLimits limits = joint_limits_manager_->getJointLimits(joint_name);
+                JointLimits limits = joint_limits_manager_->getJointLimits(lift_joint_name);
                 waist_lifting_planer_->setSingleJointLimit(limits.lower, limits.upper);
                 RCLCPP_INFO(node_->get_logger(),
-                            "Waist lifting limits updated from joint limits manager (SINGLE_JOINT)");
+                            "Waist lifting limits updated from joint limits manager (SINGLE_JOINT lift)");
+            }
+
+            if (waist_single_joint_has_pitch_ &&
+                waist_pitch_joint_index_ < joint_names_.size())
+            {
+                const std::string& pitch_joint_name = joint_names_[waist_pitch_joint_index_];
+                if (joint_limits_manager_->hasLimits(pitch_joint_name))
+                {
+                    JointLimits limits = joint_limits_manager_->getJointLimits(pitch_joint_name);
+                    waist_lifting_planer_->setSingleJointPitchLimit(limits.lower, limits.upper);
+                    RCLCPP_INFO(node_->get_logger(),
+                                "Waist pitch limits updated from joint limits manager (SINGLE_JOINT pitch)");
+                }
             }
         }
     }
 
     Eigen::VectorXd StateMoveJ::getCurrentWaistAngles()
     {
+        if (waist_lifting_planer_ && !waist_lifting_planer_->isBodyThreeJoint())
+        {
+            Eigen::VectorXd angles = Eigen::VectorXd::Zero(2);
+            if (waist_lift_joint_index_ < ctrl_interfaces_.joint_position_state_interface_.size())
+            {
+                auto value = ctrl_interfaces_.joint_position_state_interface_[waist_lift_joint_index_].get().get_optional();
+                angles(0) = value.value_or(0.0);
+            }
+            if (waist_single_joint_has_pitch_ &&
+                waist_pitch_joint_index_ < ctrl_interfaces_.joint_position_state_interface_.size())
+            {
+                auto value = ctrl_interfaces_.joint_position_state_interface_[waist_pitch_joint_index_].get().get_optional();
+                angles(1) = value.value_or(0.0);
+            }
+            return angles;
+        }
+
         Eigen::VectorXd angles = Eigen::VectorXd::Zero(waist_joint_count_);
 
         for (size_t i = 0; i < waist_joint_count_ &&
@@ -2385,6 +2912,65 @@ namespace arms_controller_common
         if (!joint_limits_manager_ || waist_positions.size() != waist_joint_count_)
         {
             return waist_positions;
+        }
+
+        if (waist_lifting_planer_ && !waist_lifting_planer_->isBodyThreeJoint())
+        {
+            std::vector<double> clamped_positions = waist_positions;
+
+            if (waist_lift_joint_index_ < joint_names_.size())
+            {
+                const std::string& lift_joint_name = joint_names_[waist_lift_joint_index_];
+                if (joint_limits_manager_->hasLimits(lift_joint_name))
+                {
+                    JointLimits limits = joint_limits_manager_->getJointLimits(lift_joint_name);
+                    if (clamped_positions[0] < limits.lower)
+                    {
+                        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                                             "Waist joint %s: clamping from %.3f to lower limit %.3f",
+                                             lift_joint_name.c_str(), clamped_positions[0], limits.lower);
+                        clamped_positions[0] = limits.lower;
+                    }
+                    else if (clamped_positions[0] > limits.upper)
+                    {
+                        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                                             "Waist joint %s: clamping from %.3f to upper limit %.3f",
+                                             lift_joint_name.c_str(), clamped_positions[0], limits.upper);
+                        clamped_positions[0] = limits.upper;
+                    }
+                }
+            }
+
+            if (waist_single_joint_has_pitch_ && clamped_positions.size() >= 2 &&
+                waist_pitch_joint_index_ < joint_names_.size())
+            {
+                const std::string& pitch_joint_name = joint_names_[waist_pitch_joint_index_];
+                if (joint_limits_manager_->hasLimits(pitch_joint_name))
+                {
+                    JointLimits limits = joint_limits_manager_->getJointLimits(pitch_joint_name);
+                    if (clamped_positions[1] < limits.lower)
+                    {
+                        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                                             "Waist joint %s: clamping from %.3f to lower limit %.3f",
+                                             pitch_joint_name.c_str(), clamped_positions[1], limits.lower);
+                        clamped_positions[1] = limits.lower;
+                    }
+                    else if (clamped_positions[1] > limits.upper)
+                    {
+                        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
+                                             "Waist joint %s: clamping from %.3f to upper limit %.3f",
+                                             pitch_joint_name.c_str(), clamped_positions[1], limits.upper);
+                        clamped_positions[1] = limits.upper;
+                    }
+                }
+            }
+            else if (!waist_single_joint_has_pitch_ && clamped_positions.size() >= 2)
+            {
+                RCLCPP_DEBUG(node_->get_logger(),
+                             "single_joint phi disabled; skipping pitch joint limit check");
+            }
+
+            return clamped_positions;
         }
 
         std::vector<double> clamped_positions = waist_positions;
@@ -2443,6 +3029,139 @@ namespace arms_controller_common
 
         RCLCPP_DEBUG(node_->get_logger(), "Created joint trajectory action at %s",
                      full_action_name.c_str());
+    }
+
+    void StateMoveJ::setupWaistLiftingPoseAction(const std::string& action_name)
+    {
+        std::string full_action_name = node_->get_name() + std::string("/") + action_name;
+        waist_lifting_pose_action_server_ = rclcpp_action::create_server<WaistLiftingPoseAction>(
+            node_,
+            full_action_name,
+            std::bind(&StateMoveJ::handleWaistLiftingPoseGoal, this, std::placeholders::_1, std::placeholders::_2),
+            std::bind(&StateMoveJ::handleWaistLiftingPoseCancel, this, std::placeholders::_1),
+            std::bind(&StateMoveJ::handleWaistLiftingPoseAccepted, this, std::placeholders::_1));
+        RCLCPP_DEBUG(node_->get_logger(), "Created waist lifting pose action at %s",
+                     full_action_name.c_str());
+    }
+
+    rclcpp_action::GoalResponse StateMoveJ::handleWaistLiftingPoseGoal(
+        const rclcpp_action::GoalUUID& uuid,
+        std::shared_ptr<const WaistLiftingPoseAction::Goal> goal)
+    {
+        (void)uuid;
+        std::lock_guard lock(target_mutex_);
+        if (!state_active_)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Rejecting waist lifting pose goal: StateMoveJ is not active");
+            return rclcpp_action::GoalResponse::REJECT;
+        }
+        if (goal->mode != WaistLiftingPoseAction::Goal::MODE_ABSOLUTE &&
+            goal->mode != WaistLiftingPoseAction::Goal::MODE_RELATIVE)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Rejecting waist lifting pose goal: invalid mode %u", goal->mode);
+            return rclcpp_action::GoalResponse::REJECT;
+        }
+        if (waist_lifting_pose_action_active_)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Rejecting waist lifting pose goal: another goal is active");
+            return rclcpp_action::GoalResponse::REJECT;
+        }
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+    }
+
+    rclcpp_action::CancelResponse StateMoveJ::handleWaistLiftingPoseCancel(
+        const std::shared_ptr<WaistLiftingPoseGoalHandle> goal_handle)
+    {
+        (void)goal_handle;
+        return rclcpp_action::CancelResponse::ACCEPT;
+    }
+
+    void StateMoveJ::handleWaistLiftingPoseAccepted(
+        const std::shared_ptr<WaistLiftingPoseGoalHandle> goal_handle)
+    {
+        std::lock_guard lock(target_mutex_);
+        const auto goal = goal_handle->get_goal();
+        auto result = std::make_shared<WaistLiftingPoseAction::Result>();
+
+        if (!waist_lifting_planer_)
+        {
+            setWaistLiftingPlaner();
+        }
+        if (!waist_lifting_planer_)
+        {
+            result->reachable = false;
+            result->success = false;
+            result->error_code = WaistLiftingPoseAction::Result::ERROR_CONTROLLER_NOT_READY;
+            result->message = "waist lifting planner is not available";
+            goal_handle->abort(result);
+            return;
+        }
+
+        Eigen::VectorXd current_angles = getCurrentWaistAngles();
+        const bool three_joint =
+            waist_lifting_planer_->isBodyThreeJoint() && current_angles.size() >= 3;
+
+        Eigen::Vector3d lifting_delta(0.0, 0.0, 0.0);
+        Eigen::Vector3d requested_target(0.0, 0.0, 0.0);
+        std::string error_message;
+        const Eigen::Vector3d input_xz_phi(goal->x, goal->z, goal->phi);
+        if (!resolveWaistPoseGoalToDelta(
+                goal->mode,
+                input_xz_phi,
+                current_angles,
+                lifting_delta,
+                requested_target,
+                error_message))
+        {
+            result->reachable = false;
+            result->success = false;
+            result->error_code = WaistLiftingPoseAction::Result::ERROR_CONTROLLER_NOT_READY;
+            result->message = error_message;
+            goal_handle->abort(result);
+            return;
+        }
+        const double requested_norm = three_joint ? lifting_delta.norm() : std::abs(lifting_delta(1));
+
+        if (!moveWaistLiftingImpl(lifting_delta))
+        {
+            result->reachable = false;
+            result->success = false;
+            Eigen::Vector3d cur(0.0, 0.0, 0.0);
+            std::string current_pose_error;
+            if (getCurrentWaistPoseForCommand(current_angles, cur, current_pose_error))
+            {
+                result->planned_x = cur.x();
+                result->planned_z = cur.y();
+                result->planned_phi = cur.z();
+            }
+            result->error_code = WaistLiftingPoseAction::Result::ERROR_UNREACHABLE;
+            result->message = "no executable waist motion (already at limit or unreachable)";
+            goal_handle->abort(result);
+            return;
+        }
+
+        const double planned_norm = waist_lifting_planer_->getLastPlannedLiftingLength();
+        constexpr double kPlannedDistanceEpsilon = 1.0e-4;
+        const bool reachable = std::abs(planned_norm - requested_norm) <= kPlannedDistanceEpsilon;
+
+        const Eigen::Vector3d planned_target = waist_lifting_planer_->getPlannedTargetPose();
+
+        waist_lifting_pose_reachable_ = reachable;
+        waist_lifting_pose_planned_target_ = planned_target;
+        active_waist_lifting_pose_goal_ = goal_handle;
+        waist_lifting_pose_action_start_time_ = node_->now();
+        waist_lifting_pose_action_active_ = true;
+        publishWaistLiftingPoseFeedback();
+        RCLCPP_INFO(node_->get_logger(),
+                    "Waist lifting pose action started: mode=%u, type=%s, reachable=%d, requested_target=(%.4f, %.4f, %.4f), planned=(%.4f, %.4f, %.4f)",
+                    goal->mode,
+                    three_joint ? "THREE_JOINT" : "SINGLE_JOINT",
+                    reachable ? 1 : 0,
+                    requested_target.x(), requested_target.y(), requested_target.z(),
+                    planned_target.x(), planned_target.y(), planned_target.z());
     }
 
     rclcpp_action::GoalResponse StateMoveJ::handleJointTrajectoryGoal(
@@ -2836,6 +3555,52 @@ namespace arms_controller_common
         active_joint_trajectory_goal_->publish_feedback(feedback);
     }
 
+    void StateMoveJ::publishWaistLiftingPoseFeedback()
+    {
+        if (!active_waist_lifting_pose_goal_ || !waist_lifting_pose_action_active_)
+        {
+            return;
+        }
+        const double elapsed =
+            std::max(0.0, (node_->now() - waist_lifting_pose_action_start_time_).seconds());
+        const double duration = std::max(waist_lifting_duration_, 1.0e-3);
+        auto feedback = std::make_shared<WaistLiftingPoseAction::Feedback>();
+        feedback->progress = std::clamp(elapsed / duration, 0.0, 1.0);
+        active_waist_lifting_pose_goal_->publish_feedback(feedback);
+    }
+
+    void StateMoveJ::finishWaistLiftingPoseAction(
+        bool success, int32_t error_code, const std::string& message)
+    {
+        if (!active_waist_lifting_pose_goal_ || !waist_lifting_pose_action_active_)
+        {
+            return;
+        }
+        auto result = std::make_shared<WaistLiftingPoseAction::Result>();
+        result->reachable = waist_lifting_pose_reachable_;
+        result->success = success;
+        result->planned_x = waist_lifting_pose_planned_target_.x();
+        result->planned_z = waist_lifting_pose_planned_target_.y();
+        result->planned_phi = waist_lifting_pose_planned_target_.z();
+        result->error_code = error_code;
+        result->message = message;
+
+        if (error_code == WaistLiftingPoseAction::Result::ERROR_CANCELED)
+        {
+            active_waist_lifting_pose_goal_->canceled(result);
+        }
+        else if (success)
+        {
+            active_waist_lifting_pose_goal_->succeed(result);
+        }
+        else
+        {
+            active_waist_lifting_pose_goal_->abort(result);
+        }
+        active_waist_lifting_pose_goal_.reset();
+        waist_lifting_pose_action_active_ = false;
+    }
+
     void StateMoveJ::finishJointTrajectoryAction(bool success, bool canceled, const std::string& message)
     {
         if (!active_joint_trajectory_goal_ || !joint_trajectory_action_active_)
@@ -2899,6 +3664,167 @@ namespace arms_controller_common
         RCLCPP_DEBUG(node_->get_logger(), "Created linear trajectory action at %s",
                      full_action_name.c_str());
     }
+
+    void StateMoveJ::setCartesianTfBuffer(std::shared_ptr<tf2_ros::Buffer> buffer)
+    {
+#ifdef HAS_LINA_PLANNING
+        cartesian_tf_buffer_ = std::move(buffer);
+#else
+        (void)buffer;
+#endif
+    }
+
+#ifdef HAS_LINA_PLANNING
+    bool StateMoveJ::transformCartesianPoseStamped(
+        const geometry_msgs::msg::PoseStamped& in,
+        geometry_msgs::msg::PoseStamped& out)
+    {
+        const std::string target_frame = cartesian_defaults_.frame_id;
+        if (in.header.frame_id.empty() || in.header.frame_id == target_frame)
+        {
+            out = in;
+            if (out.header.frame_id.empty())
+            {
+                out.header.frame_id = target_frame;
+            }
+            return true;
+        }
+
+        if (!cartesian_tf_buffer_)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Cannot transform MOVEJ cartesian pose from %s: TF buffer unavailable",
+                        in.header.frame_id.c_str());
+            return false;
+        }
+
+        try
+        {
+            const geometry_msgs::msg::TransformStamped transform =
+                cartesian_tf_buffer_->lookupTransform(
+                    target_frame, in.header.frame_id, tf2::TimePointZero);
+            tf2::doTransform(in, out, transform);
+            out.header.frame_id = target_frame;
+            return true;
+        }
+        catch (const tf2::TransformException& ex)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Cannot transform MOVEJ cartesian pose from %s to %s: %s",
+                        in.header.frame_id.c_str(), target_frame.c_str(), ex.what());
+            return false;
+        }
+    }
+
+    void StateMoveJ::handleCartesianStampedTarget(
+        const std::string& arm_name,
+        const geometry_msgs::msg::PoseStamped& pose_stamped)
+    {
+        if (!state_active_)
+        {
+            return;
+        }
+
+        geometry_msgs::msg::PoseStamped transformed;
+        if (!transformCartesianPoseStamped(pose_stamped, transformed))
+        {
+            return;
+        }
+
+        arms_ros2_control_msgs::msg::LinearMessage linear_params;
+        linear_params.arm_name = arm_name;
+        linear_params.endpoint = transformed.pose;
+        linear_params.frame_id = transformed.header.frame_id;
+        linear_params.time_mode = false;
+        linear_params.ik_type = "DLS";
+
+        std::lock_guard lock(target_mutex_);
+        std::string message;
+        double estimated_duration = 0.0;
+        if (!startLinearTrajectory(linear_params, message, estimated_duration))
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "MOVEJ stamped MoveL rejected (%s): %s",
+                        arm_name.c_str(), message.c_str());
+            return;
+        }
+        RCLCPP_DEBUG(node_->get_logger(),
+                     "MOVEJ stamped MoveL accepted (%s), estimated_duration=%.3f",
+                     arm_name.c_str(), estimated_duration);
+    }
+
+    void StateMoveJ::handleDualCartesianStampedTarget(const nav_msgs::msg::Path& path)
+    {
+        if (!state_active_)
+        {
+            return;
+        }
+
+        if (path.poses.size() != 2 && path.poses.size() != 3)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "dual_target/stamped must contain 2 or 3 poses, got %zu",
+                        path.poses.size());
+            return;
+        }
+
+        if (path.poses.size() == 3)
+        {
+            RCLCPP_DEBUG(node_->get_logger(),
+                         "dual_target/stamped includes a body pose; MOVEJ IK MoveL uses left/right only");
+        }
+
+        geometry_msgs::msg::PoseStamped left_in = path.poses[0];
+        geometry_msgs::msg::PoseStamped right_in = path.poses[1];
+        if (left_in.header.frame_id.empty())
+        {
+            left_in.header.frame_id = path.header.frame_id;
+        }
+        if (right_in.header.frame_id.empty())
+        {
+            right_in.header.frame_id = path.header.frame_id;
+        }
+
+        geometry_msgs::msg::PoseStamped left_out;
+        geometry_msgs::msg::PoseStamped right_out;
+        if (!transformCartesianPoseStamped(left_in, left_out) ||
+            !transformCartesianPoseStamped(right_in, right_out))
+        {
+            return;
+        }
+
+        arms_ros2_control_msgs::msg::LinearMessage linear_params;
+        linear_params.arm_name = "both";
+        linear_params.endpoint = left_out.pose;
+        linear_params.right_endpoint = right_out.pose;
+        linear_params.frame_id = left_out.header.frame_id;
+        linear_params.time_mode = false;
+        linear_params.ik_type = "DLS";
+
+        std::lock_guard lock(target_mutex_);
+        std::string message;
+        double estimated_duration = 0.0;
+        if (!startLinearTrajectory(linear_params, message, estimated_duration))
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "MOVEJ dual stamped MoveL rejected: %s", message.c_str());
+            return;
+        }
+        RCLCPP_DEBUG(node_->get_logger(),
+                     "MOVEJ dual stamped MoveL accepted, estimated_duration=%.3f",
+                     estimated_duration);
+    }
+#else
+    void StateMoveJ::handleCartesianStampedTarget(
+        const std::string& /*arm_name*/,
+        const geometry_msgs::msg::PoseStamped& /*pose_stamped*/)
+    {
+    }
+
+    void StateMoveJ::handleDualCartesianStampedTarget(const nav_msgs::msg::Path& /*path*/)
+    {
+    }
+#endif
 
     rclcpp_action::GoalResponse StateMoveJ::handleLinearGoal(
         const rclcpp_action::GoalUUID& uuid,

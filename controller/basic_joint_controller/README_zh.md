@@ -42,10 +42,18 @@ my_controller:
 
     # --- MoveJ ---
     movej_duration: 3.0
-    movej_interpolation_type: "tanh"  # "tanh" | "linear"
+    movej_interpolation_type: "tanh"  # "tanh" | "linear" | "doubles" | "none"
     movej_tanh_scale: 3.0
     movej_trajectory_duration: 3.0
     movej_trajectory_blend_ratio: 0.0
+    # target_joint_position（tanh / linear / doubles）：duration 是下限。
+    # 若按该时长会超过速度约束，则自动拉长。none 不受影响。
+    # 设 movej_auto_extend_duration: false 可退回固定时长。
+    # joint_trajectory_with_para 路点未填 vel/acc/jerk 时，也用这组默认值。
+    movej_max_velocity: 2.0
+    movej_max_acceleration: 4.0    # 仅 doubles
+    movej_max_jerk: 20.0           # 仅 doubles
+    movej_auto_extend_duration: true
 
     # --- 灵巧手 / 末端执行器开关与比例控制 ---
     # 需要 target_command_enabled: true
@@ -60,11 +68,33 @@ my_controller:
     waist_lifting_duration: 3.0
     waist_lifting_default_parameter: [0.25, 1.0, 5.0]  # [最大速度, 加速度, 减速度]
     waist_turning_default_parameter: [0.25, 1.0, 5.0]  # [最大速度, 加速度, 减速度]
+    # 绝对位姿 TF 坐标系（仅 waist_lifting_pose_absolute 使用）
+    # 默认对齐 FiveAges W2；机型无对应 link 时需覆盖
+    waist_absolute_source_frame: "base_footprint"  # 绝对 (x, z) 所在坐标系
+    waist_absolute_target_frame: "body_base"       # phi / 相对规划坐标系
     # (three_joint 模式专用)
     waist_l1: 0.322
     waist_l2: 0.355
     waist_rotation_direction: [1.0, 1.0, 1.0]
     waist_angle_offset: [0.0, 0.0, 0.0]
+    # (single_joint 模式专用 — 如 ARX Lift / Lift2S 棱柱升降)
+    waist_single_joint_direction: 1.0
+    waist_single_joint_offset: 0.0
+    waist_single_joint_pitch_joint: "_no_pitch_"   # 不在 joints 中则禁用俯仰
+    waist_single_joint_pitch_direction: 1.0
+    waist_single_joint_pitch_offset: 0.0
+```
+
+非 W2 机型示例：
+
+```yaml
+# ARX Lift / Lift2S
+body_joint_controller:
+  ros__parameters:
+    waist_lifting_enabled: true
+    waist_lifting_type: single_joint
+    waist_absolute_source_frame: base_link
+    waist_absolute_target_frame: lift_link
 ```
 
 ---
@@ -75,17 +105,20 @@ my_controller:
 
 | 值 | 动作 |
 |---|---|
-| `1` | 切换到 **HOME** |
-| `2` | 切换到 **HOLD** |
-| `3` | 切换到 **MOVEJ** |
+| `1` | 切换到 **HOME**（仅从 HOLD） |
+| `2` | 切换到 **HOLD**（从 HOME / MOVEJ） |
+| `4` | 切换到 **MOVEJ**（仅从 HOLD；与全身栈统一的规范命令） |
+| `3` | 切换到 **MOVEJ**（独立使用时的旧映射；在混合 OCS2/WBC 栈上 `3` 表示 OCS2） |
 | `switch_command_base`（默认 `100`） | (HOME) 循环切换到下一个构型 |
 | `switch_command_base + 1`（默认 `101`） | (HOME) 切换到构型 0 |
 | `switch_command_base + 2`（默认 `102`） | (HOME) 切换到构型 1 |
 | … | … |
 
+MOVEJ 只能回到 HOLD（`2`），不允许直接 MOVEJ → HOME。
+
 ```bash
 ros2 topic pub --once /fsm_command std_msgs/msg/Int32 "data: 1"   # → HOME
-ros2 topic pub --once /fsm_command std_msgs/msg/Int32 "data: 3"   # → MOVEJ
+ros2 topic pub --once /fsm_command std_msgs/msg/Int32 "data: 4"   # → MOVEJ
 ```
 
 ---
@@ -99,6 +132,8 @@ ros2 topic pub --once /fsm_command std_msgs/msg/Int32 "data: 3"   # → MOVEJ
 **话题：** `/{controller_name}/target_joint_position`  
 **消息类型：** `std_msgs/Float64MultiArray`  
 **生效状态：** MOVEJ
+
+`tanh` / `linear` / `doubles` 下，`movej_duration` 是**下限**。峰值关节速度受 `movej_max_velocity`（默认 2.0 rad/s）约束；不够就自动拉长。`none` 立刻跳到目标，不受此约束。
 
 ```bash
 ros2 topic pub --once /my_controller/target_joint_position \
@@ -182,12 +217,22 @@ ros2 topic pub --once /body_controller/waist_lifting_pose_relative \
 
 ### 5.7 腰部升降 — x/z/phi 绝对目标
 
-**话题：** `/{controller_name}/waist_lifting_pose_absolute`
-**消息类型：** `std_msgs/Float64MultiArray`
+**话题：** `/{controller_name}/waist_lifting_pose_absolute`  
+**消息类型：** `std_msgs/Float64MultiArray`  
 **前提：** `waist_lifting_enabled: true`，当前状态 MOVEJ
 
-语义：`data: [x, z, phi]`，表示位置 `(x, z)` 在 `base_footprint` 坐标系下，`phi` 为 `body_base` 平面角，单位 rad。  
-控制器会先将位置点变换到 `body_base` 坐标系，再在实际执行前读取当前腰部 `(x, z, phi)` 计算相对位移并复用现有规划逻辑。
+语义：`data: [x, z, phi]`。
+
+| 字段 | 坐标系（默认） | 说明 |
+|---|---|---|
+| `(x, z)` | `waist_absolute_source_frame`（默认 `base_footprint`） | 绝对位置 |
+| `phi` | 绕 `waist_absolute_target_frame`（默认 `body_base`）的平面角 | 单位 rad |
+
+控制器查询 TF `source → target`，将 `(x, z)` 变换到 target 系，再相对当前腰部位姿求增量后规划。
+
+默认对齐 **FiveAges W2**（`base_footprint` / `body_base`）。没有这两个 link 的机型需覆盖，例如 ARX Lift / Lift2S：`base_link` / `lift_link`。
+
+仅高度类指令（`waist_lifting`、`waist_lifting_command`、`target_joint_position`）**不依赖**这两个坐标系。
 
 ```bash
 ros2 topic pub --once /body_controller/waist_lifting_pose_absolute \
@@ -228,13 +273,13 @@ ros2 topic pub /body_controller/waist_turning_command std_msgs/msg/Float64 "data
 | 话题 | 消息类型 | 生效状态 | 说明 |
 |---|---|---|---|
 | `/fsm_command` | `Int32` | 任意 | FSM 状态/构型切换 |
-| `/my_controller/target_joint_position` | `Float64MultiArray` | MOVEJ | 直接关节目标 |
+| `/my_controller/target_joint_position` | `Float64MultiArray` | MOVEJ | 直接关节目标；tanh/linear/doubles 限速，必要时拉长 duration |
 | `/my_controller/target_joint_trajectory` | `JointTrajectory` | MOVEJ | 多路点轨迹 |
 | `/my_controller/target_command` | `Int32` (0/1) | MOVEJ | 灵巧手开关控制 |
 | `/my_controller/target_percent` | `Float64` (0~1) | MOVEJ | 灵巧手比例控制 |
 | `/my_controller/waist_lifting` | `Float64` | MOVEJ | 腰部升降距离 |
 | `/my_controller/waist_lifting_pose_relative` | `Float64MultiArray` | MOVEJ | 腰部局部相对位移 `[dx, dz, dphi]` |
-| `/my_controller/waist_lifting_pose_absolute` | `Float64MultiArray` | MOVEJ | 腰部绝对目标 `[x, z, phi]` |
+| `/my_controller/waist_lifting_pose_absolute` | `Float64MultiArray` | MOVEJ | 绝对目标 `[x, z, phi]`（TF 坐标系可配置） |
 | `/my_controller/waist_lifting_command` | `Float64` | MOVEJ | 腰部升降速度系数 |
 | `/my_controller/waist_turning_command` | `Float64` | MOVEJ | 腰部转向速度系数 |
 
@@ -278,7 +323,10 @@ Home 和 MoveJ 状态均支持可配置插值方式：
   phase = tanh(t/T × scale)
   pos   = start + phase × (target − start)
   ```
-- **`linear`**：匀速插值
+  对 `target_joint_position`，T 至少为 `movej_duration`，并会拉长以使起点峰值速度不超过 `movej_max_velocity`。
+- **`linear`**：匀速插值。`target_joint_position` 同样把 duration 当下限并受最大速度约束。
+- **`doubles`**：lina_planning 的 S 曲线（速度/加速度/jerk）。`target_joint_position` 语义同上。
+- **`none`**：立刻跳到目标，不做插值，也不限速。
 
 ### 线程安全
 
